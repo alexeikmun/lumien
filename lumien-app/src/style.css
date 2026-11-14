@@ -156,6 +156,11 @@ input:focus-visible, select:focus-visible { outline: none; }
 
 .hardware-card { margin: 0 14px 14px; padding: 10px 12px; border-radius: 10px; background: var(--raised); border: 1px solid var(--line); font-size: 11px; color: var(--muted); line-height: 1.55; }
 .hardware-card strong { display: block; color: var(--text-2); font-size: 11.5px; font-weight: 600; margin-bottom: 2px; }
+.brightness-control { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 4px 10px; margin-top: 8px; }
+.brightness-control span { text-align: right; color: var(--text-2); font-variant-numeric: tabular-nums; }
+.brightness-control input { min-width: 0; width: 100%; padding: 0; accent-color: var(--accent); }
+.brightness-control input:focus-visible { outline: 2px solid var(--accent); }
+.brightness-control button { min-height: 24px; padding: 2px 8px; font-size: inherit; }
 
 /* ── Backgrounds ────────────────────────────────────────── */
 .bg-tabs { margin-bottom: 14px; }

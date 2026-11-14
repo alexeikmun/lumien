@@ -172,6 +172,9 @@ function withBackgroundFile(layout: Scene, filename: string): Scene {
 function App() {
   const desktop = '__TAURI_INTERNALS__' in window;
   const [editorActive, setEditorActive] = useState(false);
+  const [brightness, setBrightness] = useState<number | null>(null);
+  const [brightnessDraft, setBrightnessDraft] = useState<number | null>(null);
+  const [brightnessBusy, setBrightnessBusy] = useState(false);
   const [youtubeUrl, setYoutubeUrl] = useState('');
   const [youtubeBusy, setYoutubeBusy] = useState(false);
   const [downloadedVideos, setDownloadedVideos] = useState<DownloadedVideo[]>([]);
@@ -332,6 +335,20 @@ function App() {
     startupApply.current = null;
     setBusy(true);
     try { await task(); } finally { setBusy(false); }
+  }
+
+  async function applyBrightness() {
+    if (brightnessDraft === null || brightnessBusy || busy || !deviceState.connected) return;
+    setBrightnessBusy(true);
+    try {
+      const actual = await invoke<number>('set_display_brightness', { value: brightnessDraft });
+      setBrightnessDraft(null);
+      setStatus(`LCD brightness set to ${actual}%.`);
+    } catch (error) {
+      setStatus('Could not set LCD brightness: ' + String(error));
+    } finally {
+      setBrightnessBusy(false);
+    }
   }
 
   const importPresets = async () => {
@@ -543,6 +560,35 @@ function App() {
       void subscription.then(unlisten => unlisten(), () => {});
     };
   }, [desktop]);
+
+  useEffect(() => {
+    if (!editorActive || !deviceState.connected || starting) {
+      setBrightness(null);
+      setBrightnessDraft(null);
+      return;
+    }
+    let active = true;
+    let changed = false;
+    const subscription = listen<number>('display-brightness-changed', ({ payload }) => {
+      if (!active) return;
+      changed = true;
+      setBrightness(payload);
+      setBrightnessDraft(null);
+    });
+    const readBrightness = async () => {
+      try {
+        const value = await invoke<number>('get_display_brightness');
+        if (active && !changed) setBrightness(value);
+      } catch {
+        // The current level is unknown until the display responds.
+      }
+    };
+    void subscription.then(readBrightness, readBrightness);
+    return () => {
+      active = false;
+      void subscription.then(unlisten => unlisten(), () => {});
+    };
+  }, [editorActive, deviceState.connected, starting]);
 
   // Hidden sign-in launches still need to find the display while a restore is pending.
   useEffect(() => {
@@ -1134,6 +1180,20 @@ function App() {
           <div className="hardware-card">
             <strong>Panorama SE · 2240 × 1080</strong>
             {deviceState.message}
+            {desktop && (
+              <form className="brightness-control" onSubmit={event => { event.preventDefault(); void applyBrightness(); }}>
+                <label htmlFor="lcd-brightness">LCD brightness</label>
+                <span>{brightnessDraft ?? brightness ?? '—'}{(brightnessDraft ?? brightness) !== null && '%'}</span>
+                <input id="lcd-brightness" type="range" min={0} max={100}
+                  value={brightnessDraft ?? brightness ?? 50}
+                  disabled={!deviceState.connected || busy || brightnessBusy}
+                  onChange={event => setBrightnessDraft(event.currentTarget.valueAsNumber)} />
+                <button type="submit" className="ghost"
+                  disabled={!deviceState.connected || busy || brightnessBusy || brightnessDraft === null || brightnessDraft === brightness}>
+                  {brightnessBusy ? 'Setting…' : 'Set'}
+                </button>
+              </form>
+            )}
           </div>
         </aside>
 

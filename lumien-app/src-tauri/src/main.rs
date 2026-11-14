@@ -32,7 +32,7 @@ use std::sync::{Arc, Mutex, LazyLock};
 use std::time::{Duration, Instant};
 use tauri::{Emitter, Manager};
 use tauri::tray::{TrayIconBuilder, TrayIconEvent, MouseButton, MouseButtonState};
-use tauri::menu::{Menu, MenuItem};
+use tauri::menu::{Menu, MenuItem, Submenu};
 
 #[repr(C)]
 struct FILETIME {
@@ -513,6 +513,53 @@ fn pause_worker(worker: &mut Option<SyncWorker>) -> Result<(Option<DisplaySessio
     let mut active = worker.take().ok_or("Display worker is shutting down")?;
     let dev = active.stop();
     Ok((dev, Arc::clone(&active.restore)))
+}
+
+const BRIGHTNESS_CHANGED: &str = "display-brightness-changed";
+const BRIGHTNESS_PRESETS: [(&str, u8); 4] = [
+    ("brightness-25", 25), ("brightness-50", 50), ("brightness-75", 75), ("brightness-100", 100),
+];
+
+fn access_brightness(app: &tauri::AppHandle, requested: Option<u8>) -> Result<u8, String> {
+    if requested.is_some_and(|value| value > 100) {
+        return Err("Brightness must be between 0 and 100%.".into());
+    }
+    ensure_usb_channel_available()?;
+    let mut worker = SYNC_WORKER.lock().map_err(|_| "USB worker lock poisoned")?;
+    let (mut dev, restore) = pause_worker(&mut worker)?;
+    let reuse = dev.is_some();
+    let mut failed_io = false;
+    let result = (|| {
+        ensure_usb_channel_available()?;
+        let session = match &mut dev {
+            Some(session) => session,
+            None => dev.insert(open_session("brightness")?),
+        };
+        let mut power = session.display_power().map_err(|e| { failed_io = true; e })?;
+        if let Some(value) = requested.filter(|value| *value != power.brightness) {
+            ensure_usb_channel_available()?;
+            power.brightness = value;
+            session.set_display_power(power).map_err(|e| { failed_io = true; e })?;
+        }
+        Ok(power.brightness)
+    })();
+    // A temporary session must not bypass the worker's pending reconnect and restore.
+    if failed_io || !reuse { dev = None; }
+    *worker = Some(SyncWorker::start(dev, restore));
+    if let (Some(_), Ok(value)) = (requested, &result) {
+        let _ = app.emit(BRIGHTNESS_CHANGED, *value);
+    }
+    result
+}
+
+#[tauri::command(async)]
+fn get_display_brightness(app: tauri::AppHandle) -> Result<u8, String> {
+    access_brightness(&app, None)
+}
+
+#[tauri::command(async)]
+fn set_display_brightness(app: tauri::AppHandle, value: u8) -> Result<u8, String> {
+    access_brightness(&app, Some(value))
 }
 
 #[tauri::command(async)]
@@ -1175,7 +1222,11 @@ fn ensure_autostart_registered() {
 fn setup_tray(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     let settings = MenuItem::with_id(app, "settings", "Settings", true, None::<&str>)?;
     let close = MenuItem::with_id(app, "close", "Close", true, None::<&str>)?;
-    let menu = Menu::with_items(app, &[&settings, &close])?;
+    let brightness = Submenu::new(app, "LCD brightness", true)?;
+    for (id, value) in BRIGHTNESS_PRESETS {
+        brightness.append(&MenuItem::with_id(app, id, format!("{value}%"), true, None::<&str>)?)?;
+    }
+    let menu = Menu::with_items(app, &[&settings, &brightness, &close])?;
 
     let mut builder = TrayIconBuilder::with_id("main-tray")
         .menu(&menu)
@@ -1202,7 +1253,16 @@ fn setup_tray(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> {
             "settings" => {
                 show_main_window(app);
             }
-            _ => {}
+            id => {
+                if let Some((_, value)) = BRIGHTNESS_PRESETS.iter().find(|(preset, _)| *preset == id) {
+                    let (app, value) = (app.clone(), *value);
+                    tauri::async_runtime::spawn_blocking(move || {
+                        if let Err(error) = set_display_brightness(app.clone(), value) {
+                            app.dialog().message(error).title("Could not set LCD brightness").show(|_| {});
+                        }
+                    });
+                }
+            }
         })
         .on_tray_icon_event(|tray, event| {
             match event {
@@ -1275,6 +1335,8 @@ fn main() {
             layout_files::restore_layout,
             layout_files::remember_layout,
             get_device_status,
+            get_display_brightness,
+            set_display_brightness,
             get_telemetry,
             editor_active,
             warm_cpu_temperature,
@@ -1300,9 +1362,11 @@ mod sync_tests {
     use super::*;
 
     #[test]
-    fn tray_menu_actions_and_identifiers_match_specification() {
-        assert_eq!("settings", "settings");
-        assert_eq!("close", "close");
+    fn tray_brightness_presets_match_their_menu_ids() {
+        assert_eq!(BRIGHTNESS_PRESETS.map(|(_, level)| level), [25, 50, 75, 100]);
+        for (id, level) in BRIGHTNESS_PRESETS {
+            assert_eq!(id, format!("brightness-{level}"));
+        }
     }
     #[test]
     fn preflight_blocks_competing_writers_but_allows_current_process() {

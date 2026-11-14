@@ -1,5 +1,11 @@
 # Lumien Project Progress & Investigation Log
 
+## LCD brightness controls — 2026-11-13
+
+- The editor's LCD card reads the current brightness and offers a 0–100% slider with an explicit Set action. The tray's LCD brightness submenu offers 25%, 50%, 75%, and 100%. Successful changes update the visible editor.
+- Both controls use the verified display configuration request and preserve the panel enable flag. Brightness operations share the USB worker lock, recheck competing processes, and return the session to the existing worker. No layout, media, rotation, pump, or fan commands are sent by the controls.
+- Offline suites passed (21 workspace, 23 desktop, 13 frontend), and the standalone Windows release built successfully. A simulated desktop check covered current value read, keyboard adjustment, one write on Set, and slider updates from a tray preset. Next hardware step: record the current LCD level, try the slider and one tray preset with telemetry running, verify the panel and content visually, and restore the original level.
+
 ## Network speed formatting — 2026-11-13
 
 - The editor preview and LCD use one decimal and lowercase `mb/s` for download and upload, including `0.0` for readings below 50 kB/s. Rates still use decimal megabytes per second. Unavailable readings show `--`.
