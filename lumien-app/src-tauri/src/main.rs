@@ -1333,12 +1333,12 @@ mod sync_tests {
     #[test]
     fn network_updates_change_value_and_unit_together() {
         let binding = ActiveBinding { group_id: 110, label_id: 112, sensor: "Network download".into() };
-        let update = binding_update(&binding, Some(1_250_000.0));
+        let update = binding_update(&binding, Some(49_999.0));
         assert_eq!(update.group_id, 110);
         assert_eq!(update.label_texts[0].label_id, 112);
-        assert_eq!(update.label_texts[0].text, "1.25");
+        assert_eq!(update.label_texts[0].text, "0.0");
         assert_eq!(update.label_texts[1].label_id, 113);
-        assert_eq!(update.label_texts[1].text, "MB/s");
+        assert_eq!(update.label_texts[1].text, "mb/s");
         assert_eq!(binding_update(&binding, None).label_texts[0].text, "--");
         let cpu = ActiveBinding { sensor: "CPU load".into(), ..binding };
         assert_eq!(binding_update(&cpu, Some(42.0)).label_texts.len(), 1);

@@ -107,11 +107,12 @@ test('network byte rates format and persist above percentage limits', () => {
   assert.deepEqual(parseScene(JSON.stringify(scene)), scene);
   const preview = withTelemetry(scene, { network_download: 2_500_000 });
   assert.equal(scene.widgets[0].value, 1_250_000.5);
-  assert.deepEqual(formatMetric('Network download', preview.widgets[0].value), { text: '2.5', unit: 'MB/s' });
-  assert.deepEqual(formatMetric('Network upload', 100_000), { text: '0.1', unit: 'MB/s' });
-  assert.deepEqual(formatMetric('Network upload', 0), { text: '0', unit: 'MB/s' });
-  assert.deepEqual(formatMetric('Network download', 2e9), { text: '2000', unit: 'MB/s' });
-  assert.equal(formatMetric('Network download', null).text, '--');
+  assert.deepEqual(formatMetric('Network download', preview.widgets[0].value), { text: '2.5', unit: 'mb/s' });
+  for (const binding of ['Network download', 'Network upload']) {
+    for (const [rate, text] of [[0, '0.0'], [49_999, '0.0'], [50_000, '0.1'], [225_000, '0.2'], [2_250_000, '2.3'], [2e9, '2000.0'], [null, '--']] as const) {
+      assert.deepEqual(formatMetric(binding, rate), { text, unit: 'mb/s' });
+    }
+  }
   assert.equal(sensors.length, 7);
   assert.throws(() => parseScene(JSON.stringify({ ...scene, widgets: [{ ...scene.widgets[0], value: -1 }] })));
   assert.throws(() => parseScene(JSON.stringify({ ...scene, widgets: [{ ...scene.widgets[0], binding: 'CPU load' }] })));

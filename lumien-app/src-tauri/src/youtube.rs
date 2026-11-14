@@ -3,10 +3,6 @@ use std::{fs, path::{Path, PathBuf}, process::{Command, Stdio}, time::{Duration,
 use std::os::windows::io::AsRawHandle;
 use std::os::windows::process::CommandExt;
 
-extern "system" {
-    fn WaitForSingleObject(handle: *mut std::ffi::c_void, milliseconds: u32) -> u32;
-}
-
 pub fn video_id(link: &str) -> Result<String, String> {
     let url = link.trim().strip_prefix("https://").ok_or("Use an HTTPS YouTube video link")?;
     let (host, rest) = url.split_once('/').ok_or("Missing video ID")?;
@@ -37,7 +33,7 @@ fn run_with_timeout(command: &mut Command, dir: &Path, stage: &str, timeout_ms: 
         .spawn().map_err(|e| format!("{stage}: {e}"))?;
     const WAIT_OBJECT_0: u32 = 0;
     const WAIT_TIMEOUT: u32 = 258;
-    match unsafe { WaitForSingleObject(child.as_raw_handle(), timeout_ms) } {
+    match unsafe { crate::WaitForSingleObject(child.as_raw_handle(), timeout_ms) } {
         WAIT_OBJECT_0 => {
             if child.wait().map_err(|e| format!("{stage}: {e}"))?.success() {
                 return Ok(());

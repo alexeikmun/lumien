@@ -13,6 +13,11 @@ use std::fs;
 use std::time::{Duration, Instant};
 use lumien_telemetry::{NetworkSampler, format_rate, format_metric, is_network};
 
+#[link(name = "kernel32")]
+extern "system" {
+    fn WaitForSingleObject(handle: *mut std::ffi::c_void, milliseconds: u32) -> u32;
+}
+
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct LayoutWidget {
     pub id: String,

@@ -73,7 +73,12 @@ pub fn format_rate(value: Option<f64>) -> (String, &'static str) {
 }
 
 pub fn format_metric(binding: &str, value: Option<f64>) -> (String, &'static str) {
-    if is_network(binding) { return format_rate(value); }
+    if is_network(binding) {
+        let text = value.filter(|v| v.is_finite() && *v >= 0.0)
+            .map(|v| format!("{:.1}", (v / 100_000.0).round().abs() / 10.0))
+            .unwrap_or_else(|| "--".into());
+        return (text, "mb/s");
+    }
     let text = value.filter(|v| v.is_finite()).map(|v| v.to_string()).unwrap_or_else(|| "--".into());
     (text, if binding.to_lowercase().contains("temp") { "°C" } else { "%" })
 }
@@ -100,5 +105,11 @@ mod tests {
         }
         assert_eq!(format_rate(None).0, "--");
         assert_eq!(format_rate(Some(f64::NAN)).0, "--");
+        for binding in ["Network download", "Network upload"] {
+            for (bytes, text) in [(0.0, "0.0"), (49_999.0, "0.0"), (50_000.0, "0.1"), (225_000.0, "0.2"), (2_250_000.0, "2.3"), (2e9, "2000.0")] {
+                assert_eq!(format_metric(binding, Some(bytes)), (text.into(), "mb/s"));
+            }
+            assert_eq!(format_metric(binding, None), ("--".into(), "mb/s"));
+        }
     }
 }

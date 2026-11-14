@@ -11,10 +11,9 @@ export const sensors = [
 export const isNetwork = (binding: string) => binding === 'Network download' || binding === 'Network upload';
 export const metricMax = (binding: string) => isNetwork(binding) ? Number.MAX_SAFE_INTEGER : 100;
 export function formatMetric(binding: string, value: number | null | undefined) {
-  const unit = isNetwork(binding) ? 'MB/s' : binding.toLowerCase().includes('temp') ? '°C' : '%';
+  const network = isNetwork(binding);
+  const unit = network ? 'mb/s' : binding.toLowerCase().includes('temp') ? '°C' : '%';
   if (value == null || !Number.isFinite(value) || value < 0) return { text: '--', unit };
-  if (isNetwork(binding)) {
-    return { text: String(Number((value / 1e6).toFixed(2))), unit };
-  }
+  if (network) return { text: (Math.round(value / 100_000) / 10).toFixed(1), unit };
   return { text: String(value), unit };
 }

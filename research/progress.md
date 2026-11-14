@@ -1,5 +1,10 @@
 # Lumien Project Progress & Investigation Log
 
+## Network speed formatting — 2026-11-13
+
+- The editor preview and LCD use one decimal and lowercase `mb/s` for download and upload, including `0.0` for readings below 50 kB/s. Rates still use decimal megabytes per second. Unavailable readings show `--`.
+- Offline checks passed: 21 workspace tests, 23 desktop tests (one hardware test ignored), 13 frontend tests, and the frontend production build. Next LCD check: apply a layout with both speed widgets and observe idle and live readings.
+
 ## Desktop performance review — 2026-11-13
 
 - Editor telemetry and USB discovery now pause while the window is hidden or minimized or Windows reports the monitor off. Hidden sign-in still checks for the LCD while a saved layout is waiting to apply. The visible preview and LCD worker sample only their bound metrics. Unchanged readings skip React state updates, and scene serialization is cached between edits.

@@ -29,7 +29,7 @@
       "visible": true,
       "width": 240,
       "x": 1757,
-      "y": 304
+      "y": 300
     },
     {
       "background": "#18262e",
@@ -80,7 +80,7 @@
       "color": "#ffffff",
       "fontFamily": "roboto",
       "fontSize": 80,
-      "height": 192,
+      "height": 200,
       "id": "b60add53-633f-4dfc-a770-898a148f07e3",
       "image": "",
       "italic": false,
@@ -90,7 +90,7 @@
       "text": "Download",
       "value": 0,
       "visible": true,
-      "width": 350,
+      "width": 420,
       "x": 1217,
       "y": 0
     },
@@ -114,6 +114,27 @@
       "width": 320,
       "x": 1220,
       "y": 304
+    },
+    {
+      "background": "#18262e",
+      "binding": "Memory usage",
+      "bold": true,
+      "color": "#ffffff",
+      "fontFamily": "roboto",
+      "fontSize": 80,
+      "height": 180,
+      "id": "ae3f4b4f-d943-4de3-85ae-f5729e654d38",
+      "image": "",
+      "italic": false,
+      "kind": "Metric value",
+      "locked": false,
+      "name": "Memory Usage",
+      "text": "MEMORY",
+      "value": 0,
+      "visible": true,
+      "width": 220,
+      "x": 1770,
+      "y": 20
     }
   ],
   "width": 2240
