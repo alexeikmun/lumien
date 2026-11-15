@@ -9,6 +9,9 @@ Designed as a modern, lightweight, and clean alternative to the proprietary TRYX
 
 ---
 
+
+<img width="1923" height="1342" alt="image" src="https://github.com/user-attachments/assets/91f1d089-58b7-45b4-9cf5-38d7cb6626b7" />
+
 ## Current Status: Reverse Engineering & Protocol Recovery
 
 Lumien is currently in the protocol discovery and reverse engineering phase. No speculative code or unstable dependencies are included.
