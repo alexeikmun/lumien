@@ -453,15 +453,21 @@ pub fn encode_file_transmit_begin_frame(file_name: &str, file_size: u32) -> Vec<
 
 /// Encodes a complete FileTransmitDataPb frame (ReqPackagePb tag 401).
 pub fn encode_file_transmit_data_frame(chunk: &[u8]) -> Vec<u8> {
-    let mut inner = Vec::with_capacity(chunk.len() + 8);
-    encode_length_delimited(1, chunk, &mut inner);
+    // Field 1 contains the chunk. Size its enclosing message before copying the bytes.
+    let length_bits = usize::BITS - chunk.len().leading_zeros();
+    let length_bytes = length_bits.max(1).div_ceil(7) as usize;
+    let inner_len = 1 + length_bytes + chunk.len();
 
-    let mut req_pkg = Vec::with_capacity(inner.len() + 16);
-    let header_bytes = [0x08, 0x01];
-    encode_length_delimited(1, &header_bytes, &mut req_pkg);
-    encode_length_delimited(401, &inner, &mut req_pkg);
-
-    encode_frame(&req_pkg)
+    let mut frame = Vec::with_capacity(FRAME_HEADER_LEN + 16 + inner_len);
+    frame.extend_from_slice(&FRAME_MAGIC);
+    frame.extend_from_slice(&[0; 4]);
+    encode_length_delimited(1, &[0x08, 0x01], &mut frame);
+    encode_tag(401, 2, &mut frame);
+    encode_varint(inner_len as u64, &mut frame);
+    encode_length_delimited(1, chunk, &mut frame);
+    let payload_len = (frame.len() - FRAME_HEADER_LEN) as u32;
+    frame[4..FRAME_HEADER_LEN].copy_from_slice(&payload_len.to_le_bytes());
+    frame
 }
 
 /// Encodes a complete FileTransmitEndPb frame (ReqPackagePb tag 402) with CRC32C.
@@ -762,6 +768,19 @@ mod tests {
     const FIXTURE_RSP_OK: &[u8] = &[
         0x54, 0x52, 0x59, 0x58, 0x0d, 0x00, 0x00, 0x00, 0x0a, 0x02, 0x08, 0x01, 0x12, 0x00, 0xc2, 0x25, 0x04, 0x0a, 0x02, 0x6f, 0x6b,
     ];
+
+    #[test]
+    fn data_frames_match_nested_encoding_at_length_boundaries() {
+        for size in [0, 1, 125, 126, 127, 128, 16381, 16382, 16383, 16384, 65536] {
+            let chunk = vec![0xa5; size];
+            let mut inner = Vec::new();
+            encode_length_delimited(1, &chunk, &mut inner);
+            let mut request = Vec::new();
+            encode_length_delimited(1, &[0x08, 0x01], &mut request);
+            encode_length_delimited(401, &inner, &mut request);
+            assert_eq!(encode_file_transmit_data_frame(&chunk), encode_frame(&request));
+        }
+    }
 
     #[test]
     fn test_encode_get_device_info_frame() {

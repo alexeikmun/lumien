@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -207,14 +208,14 @@ pub fn scan_and_import_kanali(app_config_dir: &Path) -> Result<Vec<PresetItem>, 
     // Save catalog to disk
     let catalog = PresetCatalog {
         active_file_name: Some(load_active_preset(app_config_dir)),
-        presets: presets.clone(),
+        presets,
     };
     let cat_path = dir.join("catalog.json");
     if let Ok(json) = serde_json::to_string_pretty(&catalog) {
         let _ = fs::write(&cat_path, json);
     }
 
-    Ok(presets)
+    Ok(catalog.presets)
 }
 
 pub fn get_all_presets(app_config_dir: &Path) -> Vec<PresetItem> {
@@ -286,7 +287,7 @@ pub fn find_ffmpeg(app_config_dir: &Path) -> Option<PathBuf> {
 /// Returns (file_name, h264_bytes) for the given hex color string.
 /// If hex matches one of the 8 preselected palette colors, returns compiled-in H.264 bytes immediately.
 /// Otherwise, attempts on-demand generation via FFmpeg, returning an error if FFmpeg is unavailable.
-pub fn get_or_create_solid_color_video(app_config_dir: &Path, hex: &str) -> Result<(String, Vec<u8>), String> {
+pub fn get_or_create_solid_color_video(app_config_dir: &Path, hex: &str) -> Result<(String, Cow<'static, [u8]>), String> {
     let clean = hex.trim_start_matches('#').to_ascii_lowercase();
     if clean.len() != 6 || !clean.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err("Expected six-digit hex background color".into());
@@ -294,19 +295,19 @@ pub fn get_or_create_solid_color_video(app_config_dir: &Path, hex: &str) -> Resu
     let filename = format!("solid_{}.mp4.h264_2240x1080", clean);
 
     let bytes = match clean.as_str() {
-        "000000" | "black" => SOLID_000000_H264.to_vec(),
-        "0c151d" => SOLID_0C151D_H264.to_vec(),
-        "18262e" => SOLID_18262E_H264.to_vec(),
-        "0a192f" => SOLID_0A192F_H264.to_vec(),
-        "062826" => SOLID_062826_H264.to_vec(),
-        "1f1638" => SOLID_1F1638_H264.to_vec(),
-        "2b0b18" => SOLID_2B0B18_H264.to_vec(),
-        "ffffff" | "white" => SOLID_FFFFFF_H264.to_vec(),
+        "000000" | "black" => Cow::Borrowed(SOLID_000000_H264),
+        "0c151d" => Cow::Borrowed(SOLID_0C151D_H264),
+        "18262e" => Cow::Borrowed(SOLID_18262E_H264),
+        "0a192f" => Cow::Borrowed(SOLID_0A192F_H264),
+        "062826" => Cow::Borrowed(SOLID_062826_H264),
+        "1f1638" => Cow::Borrowed(SOLID_1F1638_H264),
+        "2b0b18" => Cow::Borrowed(SOLID_2B0B18_H264),
+        "ffffff" | "white" => Cow::Borrowed(SOLID_FFFFFF_H264),
         _ => {
             let media_dir = app_config_dir.join("solid-media-v2");
             let cached_path = media_dir.join(&filename);
             if cached_path.exists() {
-                fs::read(&cached_path).map_err(|e| format!("Read cached color failed: {e}"))?
+                Cow::Owned(fs::read(&cached_path).map_err(|e| format!("Read cached color failed: {e}"))?)
             } else {
                 let _ = fs::create_dir_all(&media_dir);
                 let ffmpeg_exe = find_ffmpeg(app_config_dir);
@@ -325,7 +326,7 @@ pub fn get_or_create_solid_color_video(app_config_dir: &Path, hex: &str) -> Resu
                         .creation_flags(0x08000000)
                         .status();
                     if status.map(|s| s.success()).unwrap_or(false) && cached_path.exists() {
-                        fs::read(&cached_path).map_err(|e| format!("Read generated color failed: {e}"))?
+                        Cow::Owned(fs::read(&cached_path).map_err(|e| format!("Read generated color failed: {e}"))?)
                     } else {
                         let _ = fs::remove_file(&cached_path);
                         return Err("FFmpeg could not encode the selected background color".into());
