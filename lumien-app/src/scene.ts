@@ -1,6 +1,9 @@
 import { metricMax } from './metrics.ts';
-export const kinds = ['Metric value', 'Text'] as const;
+export const kinds = ['Metric value', 'Text', 'Disk usage', 'CPU history', 'GPU history', 'Memory bar'] as const;
 export type Kind = typeof kinds[number];
+export function historyKey(kind: Kind) {
+  return kind === 'CPU history' ? 'cpu_load' : kind === 'GPU history' ? 'gpu_load' : null;
+}
 export const fontFamilies = [
   { id: 'roboto', name: 'Roboto', css: "'Roboto', sans-serif" },
   { id: 'roboto-black', name: 'Roboto Black (Heavy Bold)', css: "'Roboto', sans-serif" },
@@ -34,7 +37,27 @@ export type Widget = {
   fontFamily: string;
   bold: boolean;
   italic: boolean;
+  drive?: string;
+  barColor?: string;
+  trackColor?: string;
 };
+
+export const diskDefaults = { drive: 'C', barColor: '#67e8d0', trackColor: '#394650' };
+
+export function diskBar(w: Widget, fraction: number) {
+  // shortcut: bundled M glyph advances, replace with LCD measurements when available.
+  const family = w.fontFamily.toLowerCase();
+  const ratio = family === 'orbitron' ? 0.928
+    : family === 'bitcount-single' || family === 'bitcount' ? 0.600
+    : family === 'rubik-glitch' || family === 'rubik' ? 0.856
+    : family === 'roboto-black' || w.bold || w.italic ? 0.90 : 0.873;
+  const gap = Math.min(8, Math.floor(w.height / 16));
+  const size = Math.max(1, Math.min(300, Math.floor(w.fontSize), Math.floor((w.height - gap * 3) / 5), Math.floor(w.width / ratio)));
+  const advance = size * ratio;
+  const steps = Math.max(1, Math.min(500, Math.floor(w.width / advance)));
+  const filled = Math.round(steps * (Number.isFinite(fraction) ? Math.max(0, Math.min(1, fraction)) : 0));
+  return { gap, size, advance, steps, filled };
+}
 export type Scene = {
   version: 2;
   name: string;
@@ -75,26 +98,30 @@ export function geometry(w: Widget): Widget {
   };
 }
 export function createWidget(kind: Kind, x = 100, y = 100): Widget {
+  const disk = kind === 'Disk usage';
+  const memoryBar = kind === 'Memory bar';
+  const history = historyKey(kind);
   return geometry({
     id: crypto.randomUUID(),
     kind,
-    name: kind === 'Text' ? 'Label Text' : 'Metric Value',
+    name: disk || history || memoryBar ? kind : kind === 'Text' ? 'Label Text' : 'Metric Value',
     x,
     y,
-    width: kind === 'Text' ? 600 : 440,
-    height: kind === 'Text' ? 120 : 220,
+    width: memoryBar ? 320 : history ? 840 : disk || kind === 'Text' ? 600 : 440,
+    height: memoryBar ? 560 : history ? 100 : disk ? 260 : kind === 'Text' ? 120 : 220,
     visible: true,
     locked: false,
-    text: kind === 'Text' ? 'SYSTEM OVERVIEW' : 'CPU TEMP',
-    color: '#ffffff',
+    text: history || disk || memoryBar ? '' : kind === 'Text' ? 'SYSTEM OVERVIEW' : 'CPU TEMP',
+    color: memoryBar ? '#67e8d0' : '#ffffff',
     background: '#18262e',
-    fontSize: kind === 'Text' ? 42 : 64,
-    value: 42,
-    binding: 'CPU temperature',
+    fontSize: memoryBar ? 80 : history || disk ? 32 : kind === 'Text' ? 42 : 64,
+    value: history || disk || memoryBar ? 0 : 42,
+    binding: memoryBar ? 'Memory usage' : history ? (history === 'cpu_load' ? 'CPU load' : 'GPU load') : disk ? '' : 'CPU temperature',
     image: '',
     fontFamily: 'roboto',
     bold: false,
     italic: false,
+    ...(disk ? diskDefaults : {}),
   });
 }
 export function sample(): Scene {
@@ -170,6 +197,16 @@ export function parseScene(text: string): Scene {
     if (typeof w.italic !== 'boolean') w.italic = false;
     for (const k of ['x', 'y', 'width', 'height', 'fontSize', 'value']) if (!Number.isFinite(w[k])) throw Error('Invalid number');
     for (const k of ['name', 'text', 'binding', 'image', 'color', 'background', 'fontFamily']) if (typeof w[k] !== 'string') throw Error('Invalid text');
+    if (w.kind === 'Disk usage') {
+      if (w.drive === undefined) w.drive = diskDefaults.drive;
+      if (typeof w.drive !== 'string' || w.drive.length !== 1 || !/^[A-Z]$/i.test(w.drive)) throw Error('Invalid disk drive letter');
+      w.drive = w.drive.toUpperCase();
+      for (const key of ['barColor', 'trackColor'] as const) {
+        if (w[key] === undefined) w[key] = diskDefaults[key];
+        if (typeof w[key] !== 'string' || !/^#[0-9a-f]{6}$/i.test(w[key])) throw Error('Invalid disk bar color');
+      }
+      if (/[^\x20-\x7e]/.test(w.text)) throw Error('Disk widget titles must use printable ASCII text.');
+    }
     if (
       w.text.length > 500 ||
       w.name.length > 120 ||

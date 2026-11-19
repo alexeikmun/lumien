@@ -3,9 +3,12 @@ import type { Scene } from './scene';
 import type { sensors } from './metrics';
 
 export type SensorKey = typeof sensors[number]['key'];
+export type DiskReading = { freeText: string; caption: string; usedFraction: number };
 interface Telemetry {
   readings: Record<string, number | null>;
   cpuTempStatus: string | null;
+  disks: Record<string, DiskReading | null>;
+  histories: Record<string, string>;
 }
 
 export interface DeviceStatus {
@@ -17,7 +20,7 @@ export interface DeviceAdapter {
   getStatus(): Promise<DeviceStatus>;
   applyScene(scene: Scene): Promise<string>;
   clearDisplay(): Promise<string>;
-  getTelemetry(keys: SensorKey[]): Promise<Telemetry>;
+  getTelemetry(keys: SensorKey[], drives: string[], historyKeys: SensorKey[]): Promise<Telemetry>;
 }
 
 export class RealDeviceAdapter implements DeviceAdapter {
@@ -51,11 +54,11 @@ export class RealDeviceAdapter implements DeviceAdapter {
     return await invoke<string>('clear_display');
   }
 
-  async getTelemetry(keys: SensorKey[]): Promise<Telemetry> {
+  async getTelemetry(keys: SensorKey[], drives: string[], historyKeys: SensorKey[]): Promise<Telemetry> {
     if (!this.isTauri()) {
-      return { readings: {}, cpuTempStatus: null };
+      return { readings: {}, cpuTempStatus: null, disks: {}, histories: {} };
     }
-    return await invoke<Telemetry>('get_telemetry', { keys });
+    return await invoke<Telemetry>('get_telemetry', { keys, drives, historyKeys });
   }
 }
 

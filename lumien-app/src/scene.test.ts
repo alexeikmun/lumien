@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { sample, parseScene, logical, geometry, createWidget, emptyScene } from './scene.ts';
+import { sample, parseScene, logical, geometry, createWidget, emptyScene, diskBar, historyKey } from './scene.ts';
 import { RealDeviceAdapter } from './adapter.ts';
 import { historyReducer, initialHistory, withTelemetry, moveWidgets, takeStartupScene } from './editor.ts';
 import { formatMetric, sensors } from './metrics.ts';
@@ -116,6 +116,39 @@ test('network byte rates format and persist above percentage limits', () => {
   assert.equal(sensors.length, 7);
   assert.throws(() => parseScene(JSON.stringify({ ...scene, widgets: [{ ...scene.widgets[0], value: -1 }] })));
   assert.throws(() => parseScene(JSON.stringify({ ...scene, widgets: [{ ...scene.widgets[0], binding: 'CPU load' }] })));
+});
+
+test('disk card settings round-trip and legacy widgets keep their existing shape', () => {
+  const oldLayout = sample();
+  const disk = { ...createWidget('Disk usage'), drive: 'D', barColor: '#aabbcc', trackColor: '#203040' };
+  const scene = { ...oldLayout, widgets: [...oldLayout.widgets, disk] };
+  assert.deepEqual(parseScene(JSON.stringify(scene)), scene);
+  assert.deepEqual(parseScene(JSON.stringify(oldLayout)), oldLayout);
+  for (const [fraction, filled] of [[0, 0], [0.5, 11], [1, 21], [NaN, 0]]) {
+    const result = diskBar(disk, fraction);
+    assert.equal(result.steps, 21);
+    assert.equal(result.filled, filled);
+  }
+  assert.throws(() => parseScene(JSON.stringify({ ...scene, widgets: [{ ...disk, drive: 'D:\\' }] })), /drive letter/);
+});
+
+test('CPU and GPU history widgets save their geometry and bold style and use separate sensors', () => {
+  const cpu = createWidget('CPU history', 120, 240);
+  const gpu = createWidget('GPU history', 120, 360);
+  cpu.bold = true;
+  gpu.bold = true;
+  const scene = { ...emptyScene(), widgets: [cpu, gpu] };
+  assert.deepEqual(parseScene(JSON.stringify(scene)), scene);
+  assert.equal(historyKey(cpu.kind), 'cpu_load');
+  assert.equal(historyKey(gpu.kind), 'gpu_load');
+});
+
+test('memory bar stays bound to RAM and round-trips as a vertical widget', () => {
+  const widget = createWidget('Memory bar', 240, 120);
+  const scene = { ...emptyScene(), widgets: [widget] };
+  assert.equal(widget.binding, 'Memory usage');
+  assert.ok(widget.height > widget.width);
+  assert.deepEqual(parseScene(JSON.stringify(scene)), scene);
 });
 
 test('font family and styles default gracefully and persist', () => {

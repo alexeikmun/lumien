@@ -1,6 +1,6 @@
 {
   "bend": true,
-  "bgColor": "#000000",
+  "bgColor": "#8b5cf6",
   "bgFile": "local_1794534141127568000.mp4.h264_2240x1080",
   "bgType": "preset",
   "grid": true,
@@ -29,7 +29,7 @@
       "visible": true,
       "width": 240,
       "x": 1757,
-      "y": 300
+      "y": 270
     },
     {
       "background": "#18262e",
@@ -50,7 +50,7 @@
       "visible": true,
       "width": 280,
       "x": 1757,
-      "y": 614
+      "y": 584
     },
     {
       "background": "#18262e",
@@ -71,7 +71,7 @@
       "visible": true,
       "width": 320,
       "x": 1220,
-      "y": 604
+      "y": 574
     },
     {
       "background": "#18262e",
@@ -113,28 +113,70 @@
       "visible": true,
       "width": 320,
       "x": 1220,
-      "y": 304
+      "y": 274
+    },
+    {
+      "background": "#18262e",
+      "binding": "CPU load",
+      "bold": true,
+      "color": "#ffffff",
+      "fontFamily": "roboto",
+      "fontSize": 54,
+      "height": 100,
+      "id": "e48debb7-378e-43fb-a92a-3e27a6833819",
+      "image": "",
+      "italic": false,
+      "kind": "CPU history",
+      "locked": false,
+      "name": "CPU history",
+      "text": "",
+      "value": 0,
+      "visible": true,
+      "width": 840,
+      "x": 1240,
+      "y": 860
+    },
+    {
+      "background": "#18262e",
+      "binding": "GPU load",
+      "bold": true,
+      "color": "#ffffff",
+      "fontFamily": "roboto",
+      "fontSize": 45,
+      "height": 100,
+      "id": "0ac93f08-e941-43b8-925f-12029a07e173",
+      "image": "",
+      "italic": false,
+      "kind": "GPU history",
+      "locked": false,
+      "name": "GPU history",
+      "text": "",
+      "value": 0,
+      "visible": true,
+      "width": 840,
+      "x": 1240,
+      "y": 960
     },
     {
       "background": "#18262e",
       "binding": "Memory usage",
-      "bold": true,
+      "bold": false,
       "color": "#ffffff",
       "fontFamily": "roboto",
       "fontSize": 80,
-      "height": 180,
-      "id": "ae3f4b4f-d943-4de3-85ae-f5729e654d38",
+      "height": 620,
+      "id": "b06e6991-b455-43f2-b7f8-fd50a27a6d72",
       "image": "",
       "italic": false,
-      "kind": "Metric value",
+      "kind": "Memory bar",
       "locked": false,
-      "name": "Memory Usage",
-      "text": "MEMORY",
+      "name": "Memory bar",
+      "text": "",
       "value": 0,
       "visible": true,
-      "width": 220,
-      "x": 1770,
-      "y": 20
+      "width": 300,
+      "x": 994,
+      "y": 383
     }
   ],
   "width": 2240

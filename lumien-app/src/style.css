@@ -234,6 +234,17 @@ input:focus-visible, select:focus-visible { outline: none; }
 /* Preview mirrors the LCD: no card, one color, value row above the title row. */
 .widget { width: 100%; height: 100%; overflow: hidden; display: flex; flex-direction: column; justify-content: center; line-height: 1.15; }
 .widget.text { white-space: pre-wrap; overflow-wrap: anywhere; }
+.widget.disk-widget { justify-content: flex-start; white-space: nowrap; }
+.disk-widget > * { flex: none; }
+.disk-bar { display: flex; height: 1.15em; }
+.disk-bar span { flex: none; }
+.widget.history-widget { flex-direction: row; justify-content: flex-start; align-items: center; gap: .25em; white-space: nowrap; font-family: 'Roboto', sans-serif; }
+.history-bars { display: flex; flex: none; align-items: flex-end; height: .85em; }
+.history-bars span { width: .8em; background: currentColor; }
+.widget.memory-widget { justify-content: flex-start; align-items: center; font-family: 'Roboto', sans-serif; }
+.memory-bar { display: flex; flex: none; align-items: flex-end; width: .8em; height: 4.6em; background: #687481; }
+.memory-bar span { width: 100%; background: currentColor; }
+.memory-percentage { width: 100%; text-align: center; }
 .metric-row { display: flex; align-items: baseline; gap: 4px; white-space: nowrap; }
 .metric-title { margin: -10px 0 0 12px; white-space: nowrap; }
 

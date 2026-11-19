@@ -9,13 +9,15 @@ macro_rules! log_usb {
 }
 
 mod layout_files;
+mod disk_widget;
+mod load_history;
 mod cpu_temperature;
 mod monitor_power;
 mod youtube;
 mod video_gallery;
 mod presets;
 use presets::PresetItem;
-use lumien_telemetry::{NetworkSampler, NetworkRates, format_metric, is_network};
+use lumien_telemetry::{DiskSampler, NetworkSampler, NetworkRates, drive_letter, format_metric, is_network};
 
 use lumien_device::{enumerate_devices, DisplaySession};
 use lumien_protocol::{
@@ -119,7 +121,7 @@ unsafe impl Sync for GpuMonitor {}
 
 static GPU_MONITOR: Mutex<(Option<GpuMonitor>, Option<Instant>)> = Mutex::new((None, None));
 
-fn read_gpu_telemetry(temperature: bool, load: bool) -> (u32, u32) {
+fn read_gpu_telemetry(temperature: bool, load: bool) -> (u32, Option<u32>) {
     let mut lock = GPU_MONITOR.lock().unwrap();
     if lock.0.is_none() && lock.1.is_none_or(|at| at.elapsed() >= Duration::from_secs(60)) {
         lock.1 = Some(Instant::now());
@@ -163,12 +165,12 @@ fn read_gpu_telemetry(temperature: bool, load: bool) -> (u32, u32) {
         if let Some(f_temp) = gpu.get_temp.filter(|_| temperature) {
             unsafe { f_temp(gpu.dev, 0, &mut temp); }
         }
-        if let Some(f_util) = gpu.get_util.filter(|_| load) {
-            unsafe { f_util(gpu.dev, &mut util); }
-        }
-        return (temp, util.gpu);
+        let load = gpu.get_util.filter(|_| load).and_then(|read| {
+            (unsafe { read(gpu.dev, &mut util) } == 0).then_some(util.gpu)
+        });
+        return (temp, load);
     }
-    (0, 0)
+    (0, None)
 }
 
 fn read_ram_load() -> u32 {
@@ -234,10 +236,22 @@ struct ActiveBinding {
     group_id: u32,
     label_id: u32,
     sensor: String,
+    disk: Option<(char, usize)>,
+    history_title: Option<&'static str>,
+    memory_bar: bool,
 }
 
-fn binding_update(binding: &ActiveBinding, value: Option<f64>) -> GroupLabelUpdate {
-    let (text, unit) = format_metric(&binding.sensor, value);
+fn binding_update(binding: &ActiveBinding, value: Option<f64>, history: &str) -> GroupLabelUpdate {
+    if binding.memory_bar {
+        return lumien_protocol::memory_bar::update(binding.group_id, value);
+    }
+    if let Some((drive, steps)) = binding.disk {
+        return disk_widget::update(binding.group_id, steps, DISKS.sample(drive));
+    }
+    let (mut text, unit) = format_metric(&binding.sensor, value);
+    if let Some(title) = binding.history_title {
+        text = load_history::row(title, history, value);
+    }
     let mut label_texts = vec![LabelTextUpdate { label_id: binding.label_id, text }];
     if is_network(&binding.sensor) {
         label_texts.push(LabelTextUpdate { label_id: binding.label_id + 1, text: unit.into() });
@@ -248,14 +262,30 @@ fn binding_update(binding: &ActiveBinding, value: Option<f64>) -> GroupLabelUpda
 // Hold this lock through stop/join and the complete command/ACK transaction.
 static SYNC_WORKER: Mutex<Option<SyncWorker>> = Mutex::new(None);
 
+struct LiveDisplay {
+    usb: DisplaySession,
+    resumes: u64,
+    background: Option<String>,
+}
+
+impl LiveDisplay {
+    fn is_current(&self) -> bool {
+        self.resumes == monitor_power::state().resumes && self.usb.is_reading()
+    }
+}
+
+fn reuse_background(active: Option<&str>, requested: &str, reuse: bool, current_session: bool) -> bool {
+    reuse && current_session && active == Some(requested)
+}
+
 struct SyncWorker {
     stop: Arc<AtomicBool>,
-    thread: Option<std::thread::JoinHandle<Option<DisplaySession>>>,
+    thread: Option<std::thread::JoinHandle<Option<LiveDisplay>>>,
     restore: Arc<Restore>,
 }
 
 impl SyncWorker {
-    fn start(dev: Option<DisplaySession>, restore: Arc<Restore>) -> Self {
+    fn start(dev: Option<LiveDisplay>, restore: Arc<Restore>) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let worker_stop = Arc::clone(&stop);
         let worker_restore = Arc::clone(&restore);
@@ -263,7 +293,7 @@ impl SyncWorker {
         Self { stop, thread: Some(thread), restore }
     }
 
-    fn stop(&mut self) -> Option<DisplaySession> {
+    fn stop(&mut self) -> Option<LiveDisplay> {
         monitor_power::stop(&self.stop);
         self.thread.take()?.join().ok().flatten()
     }
@@ -293,6 +323,12 @@ struct LayoutWidget {
     font_size: u32,
     value: f64,
     binding: String,
+    #[serde(default)]
+    drive: Option<String>,
+    #[serde(default, rename = "barColor")]
+    bar_color: Option<String>,
+    #[serde(default, rename = "trackColor")]
+    track_color: Option<String>,
     #[serde(default = "default_font_family", rename = "fontFamily", alias = "font_family")]
     font_family: String,
     #[serde(default)]
@@ -467,7 +503,7 @@ fn read_sensors(keys: &[Sensor]) -> HashMap<Sensor, Option<f64>> {
             CpuTemp => cpu_temperature::read(),
             Ram => Some(read_ram_load() as f64),
             GpuTemp => gpu.map(|(temp, _)| temp as f64),
-            GpuLoad => gpu.map(|(_, load)| load as f64),
+            GpuLoad => gpu.and_then(|(_, load)| load).map(f64::from),
             NetworkDownload => network.map(|r| r.download),
             NetworkUpload => network.map(|r| r.upload),
         });
@@ -480,13 +516,33 @@ fn read_sensors(keys: &[Sensor]) -> HashMap<Sensor, Option<f64>> {
 struct Telemetry {
     readings: HashMap<Sensor, Option<f64>>,
     cpu_temp_status: Option<String>,
+    disks: HashMap<char, Option<disk_widget::Reading>>,
+    histories: HashMap<Sensor, String>,
+}
+
+fn record_histories(keys: &[Sensor], readings: &HashMap<Sensor, Option<f64>>) -> HashMap<Sensor, String> {
+    keys.iter().filter(|key| matches!(key, Sensor::CpuLoad | Sensor::GpuLoad))
+        .map(|&key| (key, load_history::record(key, readings.get(&key).copied().flatten())))
+        .collect()
+}
+
+static DISKS: LazyLock<DiskSampler> = LazyLock::new(DiskSampler::default);
+
+#[tauri::command]
+fn get_telemetry(keys: Vec<Sensor>, drives: Option<Vec<String>>, history_keys: Option<Vec<Sensor>>) -> Result<Telemetry, String> {
+    let drives = drives.unwrap_or_default().into_iter().map(|value| {
+        drive_letter(&value).ok_or("Disk usage requires a drive letter from A to Z.")
+    }).collect::<Result<Vec<_>, _>>()?;
+    let readings = read_sensors(&keys);
+    let cpu_temp_status = keys.contains(&Sensor::CpuTemp).then(cpu_temperature::status).flatten();
+    let disks = drives.into_iter().map(|drive| (drive, DISKS.sample(drive).map(disk_widget::Reading::from))).collect();
+    let histories = record_histories(&history_keys.unwrap_or_default(), &readings);
+    Ok(Telemetry { readings, cpu_temp_status, disks, histories })
 }
 
 #[tauri::command]
-fn get_telemetry(keys: Vec<Sensor>) -> Telemetry {
-    let readings = read_sensors(&keys);
-    let cpu_temp_status = keys.contains(&Sensor::CpuTemp).then(cpu_temperature::status).flatten();
-    Telemetry { readings, cpu_temp_status }
+fn list_disk_drives() -> Vec<char> {
+    lumien_telemetry::mounted_drives()
 }
 
 #[tauri::command]
@@ -509,9 +565,9 @@ fn warm_cpu_temperature() {
     let _ = cpu_temperature::read();
 }
 
-fn pause_worker(worker: &mut Option<SyncWorker>) -> Result<(Option<DisplaySession>, Arc<Restore>), String> {
+fn pause_worker(worker: &mut Option<SyncWorker>) -> Result<(Option<LiveDisplay>, Arc<Restore>), String> {
     let mut active = worker.take().ok_or("Display worker is shutting down")?;
-    let dev = active.stop();
+    let dev = active.stop().filter(LiveDisplay::is_current);
     Ok((dev, Arc::clone(&active.restore)))
 }
 
@@ -535,11 +591,11 @@ fn access_brightness(app: &tauri::AppHandle, requested: Option<u8>) -> Result<u8
             Some(session) => session,
             None => dev.insert(open_session("brightness")?),
         };
-        let mut power = session.display_power().map_err(|e| { failed_io = true; e })?;
+        let mut power = session.usb.display_power().map_err(|e| { failed_io = true; e })?;
         if let Some(value) = requested.filter(|value| *value != power.brightness) {
             ensure_usb_channel_available()?;
             power.brightness = value;
-            session.set_display_power(power).map_err(|e| { failed_io = true; e })?;
+            session.usb.set_display_power(power).map_err(|e| { failed_io = true; e })?;
         }
         Ok(power.brightness)
     })();
@@ -666,7 +722,7 @@ async fn play_youtube(app: tauri::AppHandle, url: String) -> Result<String, Stri
 
 fn play_video_background(config: &std::path::Path, path: &std::path::Path) -> Result<String, String> {
     let (filename, size, data) = youtube::open_prepared(path)?;
-    change_background(config, filename, |dev| youtube::play_prepared(dev, filename, size, data, false))?;
+    change_background(config, filename, false, |dev| youtube::play_prepared(dev, filename, size, data, false))?;
     Ok(filename.into())
 }
 
@@ -679,20 +735,29 @@ fn restore_video_background(config: &std::path::Path, dev: &mut DisplaySession, 
 fn change_background(
     config: &std::path::Path,
     filename: &str,
+    reuse: bool,
     change: impl FnOnce(&mut DisplaySession) -> Result<(), String>,
 ) -> Result<(), String> {
-    ensure_usb_channel_available()?;
     let mut worker = SYNC_WORKER.lock().map_err(|_| "USB worker lock poisoned")?;
     let (mut dev, previous) = pause_worker(&mut worker)?;
     let mut activated = false;
     let result = (|| {
-        ensure_usb_channel_available()?;
+        if let Err(error) = ensure_usb_channel_available() {
+            dev = None;
+            return Err(error);
+        }
+        if reuse_background(dev.as_ref().and_then(|display| display.background.as_deref()), filename, reuse,
+            dev.as_ref().is_some_and(LiveDisplay::is_current)) {
+            log_usb!("INFO", &format!("Keeping active background {filename} on this USB session."));
+            return Ok(());
+        }
         if dev.is_none() { dev = Some(open_session("change_background")?); }
         let session = dev.as_mut().unwrap();
-        if let Err(e) = change(session) {
+        if let Err(e) = change(&mut session.usb) {
             dev = None;
             return Err(e);
         }
+        session.background = Some(filename.into());
         activated = true;
         if let Err(e) = presets::save_active_preset(config, filename) {
             log_usb!("WARN", &format!("Could not remember active background: {e}"));
@@ -735,8 +800,9 @@ fn activate_media(dev: &mut DisplaySession, file_name: &str) -> Result<(), Strin
     Ok(())
 }
 
-fn open_session(command: &str) -> Result<DisplaySession, String> {
-    DisplaySession::open_first().map_err(|e| {
+fn open_session(command: &str) -> Result<LiveDisplay, String> {
+    let resumes = monitor_power::state().resumes;
+    DisplaySession::open_first().map(|usb| LiveDisplay { usb, resumes, background: None }).map_err(|e| {
         log_usb!("ERROR", &format!("open_first failed during {command}: {:?}", e));
         format!("Failed to open device: {:?}", e)
     })
@@ -744,28 +810,29 @@ fn open_session(command: &str) -> Result<DisplaySession, String> {
 
 // async: keep USB transfers (and FFmpeg encodes) off the main/UI thread.
 #[tauri::command(async)]
-fn set_display_background(app: tauri::AppHandle, file_name: String) -> Result<String, String> {
+fn set_display_background(app: tauri::AppHandle, file_name: String, reuse: Option<bool>) -> Result<String, String> {
     if !layout_files::is_valid_media_name(&file_name) {
         return Err("Invalid background media file".into());
     }
     let config = app.path().app_config_dir().map_err(|e| e.to_string())?;
+    let reuse = reuse.unwrap_or(false);
     if video_gallery::is_video_filename(&file_name) {
-        change_background(&config, &file_name, |dev| restore_video_background(&config, dev, &file_name))?;
+        change_background(&config, &file_name, reuse, |dev| restore_video_background(&config, dev, &file_name))?;
         return Ok("Video playing as background.".into());
     }
-    change_background(&config, &file_name, |dev| activate_media(dev, &file_name))?;
+    change_background(&config, &file_name, reuse, |dev| activate_media(dev, &file_name))?;
     log_usb!("INFO", "Background media switched successfully.");
     Ok(format!("Background set to {}", file_name))
 }
 
 #[tauri::command(async)]
-fn set_solid_color_background(app: tauri::AppHandle, color: String) -> Result<String, String> {
+fn set_solid_color_background(app: tauri::AppHandle, color: String, reuse: Option<bool>) -> Result<String, String> {
     let config_dir = app.path().app_config_dir().map_err(|e| e.to_string())?;
     let (file_name, data) = presets::get_or_create_solid_color_video(&config_dir, &color)?;
 
     log_usb!("INFO", &format!("Executing set_solid_color_background: {} ({} bytes)", file_name, data.len()));
 
-    change_background(&config_dir, &file_name, |dev| {
+    change_background(&config_dir, &file_name, reuse.unwrap_or(false), |dev| {
         dev.transmit_file(&file_name, &data, Duration::from_millis(2000))
             .map_err(|e| format!("Transmit solid background failed: {e:?}"))?;
         activate_media(dev, &file_name)
@@ -791,11 +858,38 @@ fn apply_scene(app: tauri::AppHandle, scene_json: String) -> Result<String, Stri
 
     for (idx, w) in scene.widgets.iter().enumerate() {
         if !w.visible { continue; }
-        if w.kind != "Metric value" && w.kind != "Text" {
+        if !matches!(w.kind.as_str(), "Metric value" | "Text" | "Disk usage" | "CPU history" | "GPU history" | "Memory bar") {
             return Err(format!("Widget '{}' of kind '{}' is not supported on hardware. Keep preview-only.", w.name, w.kind));
         }
 
         let gid = 100 + (idx as u32 * 10);
+        if w.kind == "Disk usage" {
+            let drive = drive_letter(w.drive.as_deref().unwrap_or("C"))
+                .ok_or("Disk usage requires a drive letter from A to Z.")?;
+            let (group, steps) = disk_widget::group(w, gid, drive, DISKS.sample(drive))?;
+            groups.push(group);
+            bindings.push(ActiveBinding { group_id: gid, label_id: gid + 2, sensor: String::new(), disk: Some((drive, steps)), history_title: None, memory_bar: false });
+            continue;
+        }
+        if w.kind == "Memory bar" {
+            let mut group = LabelGroup {
+                group_id: gid, group_x: w.x, group_y: w.y, group_width: w.width, group_height: w.height,
+                text_align: TextAlign::Center, line_gap: 0, labels: Vec::new(),
+            };
+            lumien_protocol::memory_bar::labels(&mut group, w.font_size, parse_hex_color(&w.color), Some(f64::from(read_ram_load())));
+            groups.push(lumien_protocol::memory_bar::track_group(&group));
+            groups.push(group);
+            bindings.push(ActiveBinding {
+                group_id: gid, label_id: gid + 1, sensor: "Memory usage".into(),
+                disk: None, history_title: None, memory_bar: true,
+            });
+            continue;
+        }
+        let history = match w.kind.as_str() {
+            "CPU history" => Some(("CPU", "CPU load")),
+            "GPU history" => Some(("GPU", "GPU load")),
+            _ => None,
+        };
         let color = parse_hex_color(&w.color);
         let device_font = resolve_device_font(&w.font_family, w.bold, w.italic);
         if !w.value.is_finite() || w.value < 0.0 || w.value > if is_network(&w.binding) { 9_007_199_254_740_991.0 } else { 100.0 } {
@@ -862,6 +956,9 @@ fn apply_scene(app: tauri::AppHandle, scene_json: String) -> Result<String, Stri
                 group_id: gid,
                 label_id: gid + 2,
                 sensor: w.binding.clone(),
+                disk: None,
+                history_title: None,
+                memory_bar: false,
             });
         } else {
             let label = Label {
@@ -872,10 +969,12 @@ fn apply_scene(app: tauri::AppHandle, scene_json: String) -> Result<String, Stri
                 background: LabelBackground::None,
                 background_color: 0,
                 gradient_color: 0,
-                text_font: device_font,
-                text_size: w.font_size,
+                text_font: if history.is_some() { resolve_device_font("roboto", w.bold, false) } else { device_font },
+                text_size: if history.is_some() {
+                    w.font_size.min(w.width / 24).min(w.height / 2).clamp(1, 300)
+                } else { w.font_size },
                 text_color: color,
-                text: w.text.clone(),
+                text: history.map_or_else(|| w.text.clone(), |(title, _)| load_history::row(title, "", None)),
             };
             groups.push(LabelGroup {
                 group_id: gid,
@@ -887,6 +986,12 @@ fn apply_scene(app: tauri::AppHandle, scene_json: String) -> Result<String, Stri
                 line_gap: 0,
                 labels: vec![label],
             });
+            if let Some((title, sensor)) = history {
+                bindings.push(ActiveBinding {
+                    group_id: gid, label_id: gid + 1, sensor: sensor.into(),
+                    disk: None, history_title: Some(title), memory_bar: false,
+                });
+            }
         }
     }
 
@@ -922,10 +1027,10 @@ fn apply_scene(app: tauri::AppHandle, scene_json: String) -> Result<String, Stri
 
 enum Transfer { Failed(String), Rejected(String) }
 
-fn send_layout(dev: &mut Option<DisplaySession>, frame: &[u8]) -> Result<(), Transfer> {
+fn send_layout(dev: &mut Option<LiveDisplay>, frame: &[u8]) -> Result<(), Transfer> {
     ensure_usb_channel_available().map_err(Transfer::Rejected)?;
     if dev.is_none() { *dev = Some(open_session("layout").map_err(Transfer::Failed)?); }
-    send_run_config(dev.as_mut().unwrap(), frame)
+    send_run_config(&mut dev.as_mut().unwrap().usb, frame)
 }
 
 /// Sends a RunConfig layout frame and waits for its ACK.
@@ -960,41 +1065,52 @@ struct Restore {
 }
 
 /// Restores the active background and layout on the worker's current session.
-fn restore_display(dev: &mut DisplaySession, restore: &Restore) -> Result<(), String> {
+fn restore_display(dev: &mut LiveDisplay, restore: &Restore) -> Result<(), String> {
     ensure_usb_channel_available()?;
+    dev.background = None;
     if let Some(config) = restore.config_dir.as_deref() {
         let media = presets::load_active_preset(config);
         if layout_files::is_valid_media_name(&media) {
             let background = if video_gallery::is_video_filename(&media) {
-                restore_video_background(config, dev, &media)
+                restore_video_background(config, &mut dev.usb, &media)
             } else {
-                activate_media(dev, &media)
+                activate_media(&mut dev.usb, &media)
             };
-            if let Err(e) = background {
-                log_usb!("WARN", &format!("Restore: background {media} not re-activated: {e}"));
+            match background {
+                Ok(()) => dev.background = Some(media),
+                Err(e) => log_usb!("WARN", &format!("Restore: background {media} not re-activated: {e}")),
             }
         }
     }
     if restore.frame.is_empty() { return Ok(()); }
     ensure_usb_channel_available()?;
-    match send_run_config(dev, &restore.frame) {
+    match send_run_config(&mut dev.usb, &restore.frame) {
         Ok(()) => Ok(()),
         Err(Transfer::Failed(e) | Transfer::Rejected(e)) => Err(e),
     }
 }
 
+fn reconnect_backoff(previous: Duration) -> Duration {
+    (previous * 2).clamp(Duration::from_secs(1), Duration::from_secs(10))
+}
+
 /// Owns the display handle for an applied layout: pushes 1 Hz telemetry, and when the display stops
 /// answering or the PC resumes from sleep, reconnects and restores background + layout with backoff.
-fn run_sync_worker(stop: &AtomicBool, mut dev: Option<DisplaySession>, restore: &Restore) -> Option<DisplaySession> {
-    const MAX_BACKOFF: Duration = Duration::from_secs(10);
+fn run_sync_worker(stop: &AtomicBool, mut dev: Option<LiveDisplay>, restore: &Restore) -> Option<LiveDisplay> {
     log_usb!("INFO", "Layout worker started (1 Hz telemetry, automatic display recovery).");
-    let mut seen_resumes = monitor_power::state().resumes;
+    let mut seen_resumes = dev.as_ref().map_or_else(|| monitor_power::state().resumes, |display| display.resumes);
     let mut synced = None;
     let mut restore_on_wake = dev.is_none() && restore.recover_content;
     let mut attempted_off = None;
     let mut backoff = Duration::from_secs(1);
     let mut failures = 0u32;
-    let keys: Vec<_> = restore.bindings.iter().map(|b| Sensor::for_binding(&b.sensor)).collect();
+    let binding_keys: Vec<_> = restore.bindings.iter().map(|binding| {
+        binding.disk.is_none().then(|| Sensor::for_binding(&binding.sensor))
+    }).collect();
+    let keys: Vec<_> = binding_keys.iter().flatten().copied().collect();
+    let history_keys: Vec<_> = restore.bindings.iter().zip(&binding_keys)
+        .filter_map(|(binding, key)| key.filter(|_| binding.history_title.is_some()))
+        .collect();
     while !stop.load(Ordering::SeqCst) {
         let state = monitor_power::state();
         if state.resumes != seen_resumes {
@@ -1002,7 +1118,7 @@ fn run_sync_worker(stop: &AtomicBool, mut dev: Option<DisplaySession>, restore: 
             dev = None;
             synced = None;
             restore_on_wake = restore.recover_content;
-            backoff = Duration::from_secs(3);
+            backoff = Duration::ZERO;
         }
         let on = state.on();
         if dev.is_none() {
@@ -1022,7 +1138,7 @@ fn run_sync_worker(stop: &AtomicBool, mut dev: Option<DisplaySession>, restore: 
                 Err(e) => {
                     failures += 1;
                     if failures == 1 || failures % 30 == 0 { log_usb!("WARN", &format!("Display restore attempt {failures} failed: {e}")); }
-                    backoff = (backoff * 2).min(MAX_BACKOFF);
+                    backoff = reconnect_backoff(backoff);
                 }
             }
             continue;
@@ -1030,14 +1146,21 @@ fn run_sync_worker(stop: &AtomicBool, mut dev: Option<DisplaySession>, restore: 
 
         if synced != Some(on) || (on && restore_on_wake) {
             let session = dev.as_mut().expect("display connected");
-            let mut result = Ok(true);
-            if on && restore_on_wake {
-                result = restore_display(session, restore).map(|_| true);
-                if result.is_ok() { restore_on_wake = false; }
-            }
-            if let Some(config) = restore.config_dir.as_deref() {
-                result = result.and_then(|_| monitor_power::sync(session, config, on));
-            }
+            // Turn the panel on before a potentially long media upload.
+            let result = restore.config_dir.as_deref().map_or(Ok(true), |config| {
+                monitor_power::sync(&mut session.usb, config, on)
+            }).and_then(|synced| {
+                if !synced || stop.load(Ordering::SeqCst) || monitor_power::state() != state {
+                    return Ok(false);
+                }
+                if on && restore_on_wake {
+                    let start = Instant::now();
+                    restore_display(session, restore)?;
+                    restore_on_wake = false;
+                    log_usb!("INFO", &format!("Display content restored in {:?}.", start.elapsed()));
+                }
+                Ok(true)
+            });
             match result {
                 Ok(true) => {}
                 Ok(false) => continue,
@@ -1046,7 +1169,7 @@ fn run_sync_worker(stop: &AtomicBool, mut dev: Option<DisplaySession>, restore: 
                     dev = None;
                     if !on { attempted_off = Some(state.transitions); }
                     restore_on_wake = restore.recover_content;
-                    backoff = (backoff * 2).min(MAX_BACKOFF);
+                    backoff = reconnect_backoff(backoff);
                     continue;
                 }
             }
@@ -1064,8 +1187,13 @@ fn run_sync_worker(stop: &AtomicBool, mut dev: Option<DisplaySession>, restore: 
         if !monitor_power::wait(state, telemetry.then_some(Duration::from_secs(1)), stop) { continue; }
 
         let readings = read_sensors(&keys);
-        let updates: Vec<_> = restore.bindings.iter().zip(&keys)
-            .map(|(binding, key)| binding_update(binding, readings[key]))
+        let histories = record_histories(&history_keys, &readings);
+        let updates: Vec<_> = restore.bindings.iter().zip(&binding_keys)
+            .map(|(binding, key)| {
+                let value = key.and_then(|key| readings[&key]);
+                let history = key.and_then(|key| histories.get(&key)).map_or("", String::as_str);
+                binding_update(binding, value, history)
+            })
             .collect();
         let Ok(update_frame) = encode_batch_label_update_frame(&updates) else { continue };
 
@@ -1076,7 +1204,7 @@ fn run_sync_worker(stop: &AtomicBool, mut dev: Option<DisplaySession>, restore: 
             continue;
         }
         if stop.load(Ordering::SeqCst) || monitor_power::state() != state { continue; }
-        let session = dev.as_mut().expect("checked above");
+        let session = &mut dev.as_mut().expect("checked above").usb;
         let result = session.write_frame(&update_frame, Duration::from_millis(500))
             .map_err(|e| format!("write: {:?}", e))
             .and_then(|_| session.read_frame(Duration::from_millis(500)).map_err(|e| format!("ACK read: {:?}", e)))
@@ -1338,6 +1466,7 @@ fn main() {
             get_display_brightness,
             set_display_brightness,
             get_telemetry,
+            list_disk_drives,
             editor_active,
             warm_cpu_temperature,
             apply_scene,
@@ -1360,6 +1489,25 @@ fn main() {
 #[cfg(test)]
 mod sync_tests {
     use super::*;
+
+    #[test]
+    fn failed_immediate_reconnect_backs_off() {
+        let mut delay = Duration::ZERO;
+        for seconds in [1, 2, 4, 8, 10, 10] {
+            delay = reconnect_backoff(delay);
+            assert_eq!(delay, Duration::from_secs(seconds));
+        }
+    }
+
+    #[test]
+    fn background_reuse_requires_a_matching_acknowledged_session() {
+        let active = Some("video-a");
+        assert!(reuse_background(active, "video-a", true, true));
+        assert!(!reuse_background(active, "video-b", true, true));
+        assert!(!reuse_background(None, "video-a", true, true));
+        assert!(!reuse_background(active, "video-a", true, false));
+        assert!(!reuse_background(active, "video-a", false, true));
+    }
 
     #[test]
     fn tray_brightness_presets_match_their_menu_ids() {
@@ -1396,16 +1544,16 @@ mod sync_tests {
 
     #[test]
     fn network_updates_change_value_and_unit_together() {
-        let binding = ActiveBinding { group_id: 110, label_id: 112, sensor: "Network download".into() };
-        let update = binding_update(&binding, Some(49_999.0));
+        let binding = ActiveBinding { group_id: 110, label_id: 112, sensor: "Network download".into(), disk: None, history_title: None, memory_bar: false };
+        let update = binding_update(&binding, Some(49_999.0), "");
         assert_eq!(update.group_id, 110);
         assert_eq!(update.label_texts[0].label_id, 112);
         assert_eq!(update.label_texts[0].text, "0.0");
         assert_eq!(update.label_texts[1].label_id, 113);
         assert_eq!(update.label_texts[1].text, "mb/s");
-        assert_eq!(binding_update(&binding, None).label_texts[0].text, "--");
+        assert_eq!(binding_update(&binding, None, "").label_texts[0].text, "--");
         let cpu = ActiveBinding { sensor: "CPU load".into(), ..binding };
-        assert_eq!(binding_update(&cpu, Some(42.0)).label_texts.len(), 1);
+        assert_eq!(binding_update(&cpu, Some(42.0), "").label_texts.len(), 1);
     }
 
     #[test]

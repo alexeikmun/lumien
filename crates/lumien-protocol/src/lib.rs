@@ -2,6 +2,8 @@
 //!
 //! Reconstructed from TRYX KANALI UDB.exe (Windows 11 x64).
 
+pub mod memory_bar;
+
 pub const FRAME_MAGIC: [u8; 4] = *b"TRYX";
 pub const FRAME_HEADER_LEN: usize = 8;
 pub const CANVAS_WIDTH: u32 = 2240;

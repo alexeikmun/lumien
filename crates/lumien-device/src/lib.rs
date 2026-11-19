@@ -508,6 +508,10 @@ impl Drop for StopEvent {
 }
 
 impl DisplaySession {
+    pub fn is_reading(&self) -> bool {
+        self.reader.as_ref().is_some_and(|reader| !reader.is_finished())
+    }
+
     pub fn open_first() -> Result<Self, DeviceError> {
         let device = Arc::new(PanoramaDevice::open_first()?);
         let stop = Arc::new(StopEvent::new()?);

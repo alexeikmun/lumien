@@ -16,11 +16,14 @@ import {
   profile,
   fontFamilies,
   getCssFontFamily,
+  diskBar,
+  diskDefaults,
+  historyKey,
   type Scene,
   type Widget,
   type Kind,
 } from './scene';
-import { device } from './adapter';
+import { device, type DiskReading } from './adapter';
 import { invoke } from '@tauri-apps/api/core';
 import { historyReducer, initialHistory, withTelemetry, moveWidgets, takeStartupScene } from './editor';
 import { sensors, isNetwork, metricMax, formatMetric } from './metrics';
@@ -41,8 +44,53 @@ function fontStyleOf(w: Widget) {
 
 // Mirrors apply_scene's LabelGroup: value + unit on the primary row, title on the subtitle row,
 // one text color, no widget background, and the same size multipliers/clamps the LCD uses.
-function Preview({ w, readings, cpuTempStatus }: { w: Widget; readings: Record<string, number | null>; cpuTempStatus: string | null }) {
+function Preview({ w, readings, cpuTempStatus, disk, histories }: {
+  w: Widget; readings: Record<string, number | null>; cpuTempStatus: string | null; disk?: DiskReading | null;
+  histories: Record<string, string>;
+}) {
   const font = fontStyleOf(w);
+  if (w.kind === 'Memory bar') {
+    const value = readings.ram;
+    const fill = Math.round(clamp(value ?? 0, 0, 100) * 32 / 100) / 32;
+    const size = clamp(Math.min(w.fontSize, Math.floor(w.width / 4), Math.floor(w.height / 8)), 1, 300);
+    return (
+      <div className="widget memory-widget" style={{ color: w.color, fontSize: size }}>
+        <div className="memory-bar" aria-hidden="true"><span style={{ height: `${fill * 100}%` }} /></div>
+        <span className="memory-percentage">{value == null ? '--' : Math.round(value)}%</span>
+      </div>
+    );
+  }
+  const history = historyKey(w.kind);
+  if (history) {
+    const value = readings[history];
+    const blocks = [...(histories[history] ?? '').padStart(16, ' ')];
+    const size = clamp(Math.min(w.fontSize, Math.floor(w.width / 24), Math.floor(w.height / 2)), 1, 300);
+    return (
+      <div className="widget history-widget" style={{ color: w.color, fontSize: size, fontWeight: w.bold ? 700 : 400 }}>
+        <span>{history === 'cpu_load' ? 'CPU' : 'GPU'} [</span>
+        <div className="history-bars" aria-hidden="true">
+          {blocks.map((block, i) => (
+            <span key={i} style={{ height: block === ' ' ? 0 : `${(block.charCodeAt(0) - 0x2580) * 12.5}%` }} />
+          ))}
+        </div>
+        <span>] {value == null ? '--' : Math.round(value)}%</span>
+      </div>
+    );
+  }
+  if (w.kind === 'Disk usage') {
+    const { gap, size, advance, steps, filled } = diskBar(w, disk?.usedFraction ?? 0);
+    return (
+      <div className="widget disk-widget" style={{ ...font, color: w.color, fontSize: size, gap }}>
+        <span>{w.text || `DISK ${w.drive ?? diskDefaults.drive}:`}</span>
+        <span>{disk?.freeText ?? '--'}</span>
+        <div className="disk-bar" aria-hidden="true">
+          <span style={{ width: advance * filled, backgroundColor: w.barColor ?? diskDefaults.barColor }} />
+          <span style={{ width: advance * (steps - filled), backgroundColor: w.trackColor ?? diskDefaults.trackColor }} />
+        </div>
+        <span>{disk?.caption ?? '--'}</span>
+      </div>
+    );
+  }
   if (w.kind === 'Text') {
     return <div className="widget text" style={{ ...font, color: w.color, fontSize: w.fontSize }}>{w.text}</div>;
   }
@@ -190,6 +238,9 @@ function App() {
     [starting, setStarting] = useState(desktop),
     [fileError, setFileError] = useState<string | null>(null),
     [readings, setReadings] = useState<Record<string, number | null>>({}),
+    [diskReadings, setDiskReadings] = useState<Record<string, DiskReading | null>>({}),
+    [histories, setHistories] = useState<Record<string, string>>({}),
+    [diskDrives, setDiskDrives] = useState<string[]>([]),
     [cpuTempStatus, setCpuTempStatus] = useState<string | null>(null),
     [pending, setPending] = useState<'new' | { scene: Scene; path: string } | null>(null),
     [zoom, setZoom] = useState(1),
@@ -246,8 +297,13 @@ function App() {
   const selection = scene.widgets.filter(v => selected.has(v.id));
   const sceneJson = useMemo(() => JSON.stringify(scene), [scene]);
   const sensorSignature = useMemo(() => sensors.map(s => Number(scene.widgets.some(
-    w => w.visible && w.kind === 'Metric value' && w.binding === s.binding,
+    w => w.visible && ((w.kind === 'Metric value' && w.binding === s.binding)
+      || (w.kind === 'Memory bar' && s.key === 'ram') || historyKey(w.kind) === s.key),
   ))).join(''), [scene.widgets]);
+  const historySignature = useMemo(() => [...new Set(scene.widgets
+    .filter(w => w.visible).map(w => historyKey(w.kind)).filter(key => key !== null))].sort().join(','), [scene.widgets]);
+  const diskSignature = useMemo(() => [...new Set(scene.widgets
+    .filter(w => w.visible && w.kind === 'Disk usage').map(w => w.drive ?? diskDefaults.drive))].sort().join(''), [scene.widgets]);
   const pollDeviceStatus = !desktop || editorActive || (!starting && startupApply.current !== null);
   const w = selection.length === 1 ? selection[0] : undefined,
     scale = fit * zoom,
@@ -460,10 +516,10 @@ function App() {
   async function applyBackground(layout: Scene) {
     if (!desktop) return;
     if (layout.bgType === 'solid') {
-      await invoke('set_solid_color_background', { color: layout.bgColor });
+      await invoke('set_solid_color_background', { color: layout.bgColor, reuse: true });
       setPlayingVideo(null);
     } else if (layout.bgFile) {
-      await invoke('set_display_background', { fileName: layout.bgFile });
+      await invoke('set_display_background', { fileName: layout.bgFile, reuse: true });
       setPlayingVideo(isLibraryVideo(layout.bgFile) ? layout.bgFile : null);
     }
   }
@@ -611,20 +667,30 @@ function App() {
   useEffect(() => {
     if (!editorActive) return;
     const keys = sensors.filter((_, index) => sensorSignature[index] === '1').map(s => s.key);
-    if (!keys.length) {
+    const historyKeys = keys.filter(key => historySignature.split(',').includes(key));
+    const drives = [...diskSignature];
+    if (!keys.length && !drives.length) {
       setReadings(previous => Object.keys(previous).length ? {} : previous);
       setCpuTempStatus(null);
+      setDiskReadings(previous => Object.keys(previous).length ? {} : previous);
+      setHistories(previous => Object.keys(previous).length ? {} : previous);
       return;
     }
     let active = true;
     let timer: ReturnType<typeof setTimeout>;
     const poll = async () => {
       try {
-        const { readings: telemetry, cpuTempStatus: tempStatus } = await device.getTelemetry(keys);
+        const { readings: telemetry, cpuTempStatus: tempStatus, disks, histories: trends } = await device.getTelemetry(keys, drives, historyKeys);
         if (!active) return;
         setReadings(previous => Object.keys(previous).length === keys.length
           && keys.every(key => previous[key] === telemetry[key]) ? previous : telemetry);
         setCpuTempStatus(tempStatus);
+        setHistories(previous => Object.keys(previous).length === historyKeys.length
+          && historyKeys.every(key => previous[key] === trends[key]) ? previous : trends);
+        setDiskReadings(previous => Object.keys(previous).length === drives.length && drives.every(drive => {
+          const before = previous[drive], after = disks[drive];
+          return before?.usedFraction === after?.usedFraction && before?.freeText === after?.freeText && before?.caption === after?.caption;
+        }) ? previous : disks);
       } catch {
         // telemetry is best effort; widgets fall back to their saved values
       }
@@ -635,7 +701,17 @@ function App() {
       active = false;
       clearTimeout(timer);
     };
-  }, [editorActive, sensorSignature]);
+  }, [editorActive, sensorSignature, diskSignature, historySignature]);
+
+  const showDrivePicker = desktop && editorActive && w?.kind === 'Disk usage';
+  useEffect(() => {
+    if (!showDrivePicker) return;
+    let active = true;
+    void invoke<string[]>('list_disk_drives').then(drives => {
+      if (active) setDiskDrives(drives);
+    }).catch(() => {});
+    return () => { active = false; };
+  }, [showDrivePicker]);
 
   function commit(next: Scene) {
     dispatch({ type: 'commit', scene: next });
@@ -896,6 +972,8 @@ function App() {
   const docLocked = fileBusy || !!pending;
   const canvasBg = showCanvasBg && scene.bgType === 'solid' ? solidColor : '#000000';
   const fam = (w?.fontFamily || 'roboto').toLowerCase();
+  const isHistory = w !== undefined && historyKey(w.kind) !== null;
+  const isMemoryBar = w?.kind === 'Memory bar';
   const singleWeight = fam === 'orbitron' || fam === 'bitcount-single' || fam === 'rubik-glitch';
 
   return (
@@ -985,8 +1063,8 @@ function App() {
                         onDragStart={(e) => e.dataTransfer.setData('lumien/widget', kind)}
                         onClick={() => add(kind)}>
                         <span className="tile-icon"><Icon name={kind === 'Text' ? 'text' : 'gauge'} size={17} /></span>
-                        <strong>{kind === 'Text' ? 'Text' : 'Live metric'}</strong>
-                        <small>{kind === 'Text' ? 'Title or label' : 'Sensor reading'}</small>
+                        <strong>{kind === 'Metric value' ? 'Live metric' : kind}</strong>
+                        <small>{kind === 'Text' ? 'Title or label' : kind === 'Disk usage' ? 'Drive space and fill bar' : kind === 'Memory bar' ? 'Used RAM' : historyKey(kind) ? 'Recent load' : 'Sensor reading'}</small>
                       </button>
                     ))}
                   </div>
@@ -1323,7 +1401,8 @@ function App() {
                       viewport.current!.setPointerCapture(e.pointerId);
                     }}
                   >
-                    <Preview w={previewScene.widgets.find(a => a.id === v.id)!} readings={readings} cpuTempStatus={cpuTempStatus} />
+                    <Preview w={previewScene.widgets.find(a => a.id === v.id)!} readings={readings}
+                      cpuTempStatus={cpuTempStatus} disk={diskReadings[v.drive ?? diskDefaults.drive]} histories={histories} />
                     {w?.id === v.id && !v.locked && (
                       <button
                         aria-label="Resize selected widget"
@@ -1383,11 +1462,36 @@ function App() {
                   </section>
                 )}
 
+                {w.kind === 'Disk usage' && (
+                  <section className="section">
+                    <h3 className="section-title">Disk usage</h3>
+                    <label className="field">
+                      Drive
+                      <select aria-label="Drive" value={w.drive ?? diskDefaults.drive} onChange={e => patch({ drive: e.currentTarget.value })}>
+                        {[...new Set([...(diskDrives.length ? diskDrives : ['C']), w.drive ?? diskDefaults.drive])].sort()
+                          .map(drive => <option key={drive} value={drive}>{drive}:</option>)}
+                      </select>
+                    </label>
+                    <div className="fields">
+                      {(['barColor', 'trackColor'] as const).map(key => (
+                        <label key={key} className="field">
+                          {key === 'barColor' ? 'Used space' : 'Free space'}
+                          <span className="color-field">
+                            <input type="color" value={w[key] ?? diskDefaults[key]} {...live(key)} />
+                          </span>
+                        </label>
+                      ))}
+                    </div>
+                  </section>
+                )}
                 <section className="section">
                   <h3 className="section-title">Text</h3>
+                  {!isHistory && !isMemoryBar && <>
                   <label className="field">
                     {w.kind === 'Text' ? 'Text' : 'Title'}
-                    <input maxLength={500} value={w.text} {...live('text')} />
+                    <input maxLength={500} value={w.text} {...live('text')}
+                      placeholder={w.kind === 'Disk usage' ? `DISK ${w.drive ?? diskDefaults.drive}:` : undefined}
+                      onChange={e => previewEdit({ text: w.kind === 'Disk usage' ? e.currentTarget.value.replace(/[^\x20-\x7e]/g, '') : e.currentTarget.value })} />
                   </label>
                   <label className="field">
                     Font
@@ -1395,11 +1499,12 @@ function App() {
                       {fontFamilies.map((f) => <option key={f.id} value={f.id}>{f.name}</option>)}
                     </select>
                   </label>
-                  <div className="style-row">
-                    <button className="toggle" aria-pressed={fam === 'roboto-black' || w.bold} disabled={singleWeight || fam === 'roboto-black'} onClick={() => patch({ bold: !w.bold })} title="Bold"><b>B</b> Bold</button>
-                    <button className="toggle" aria-pressed={!singleWeight && w.italic} disabled={singleWeight} onClick={() => patch({ italic: !w.italic })} title="Italic"><i>I</i> Italic</button>
-                  </div>
-                  {singleWeight && <p className="note">The display only has the regular style of this font.</p>}
+                  </>}
+                  {!isMemoryBar && <div className="style-row">
+                    <button className="toggle" aria-pressed={w.bold || (!isHistory && fam === 'roboto-black')} disabled={!isHistory && (singleWeight || fam === 'roboto-black')} onClick={() => patch({ bold: !w.bold })} title="Bold"><b>B</b> Bold</button>
+                    {!isHistory && <button className="toggle" aria-pressed={!singleWeight && w.italic} disabled={singleWeight} onClick={() => patch({ italic: !w.italic })} title="Italic"><i>I</i> Italic</button>}
+                  </div>}
+                  {!isHistory && !isMemoryBar && singleWeight && <p className="note">The display only has the regular style of this font.</p>}
                   <div className="fields">
                     <NumberField label="Size" value={w.fontSize} min={12} max={200} {...numberProps('fontSize')} />
                     <label className="field">

@@ -1,5 +1,50 @@
 # Lumien Project Progress & Investigation Log
 
+## LCD wake latency — 2026-11-14
+
+- Windows recorded a sleep and resume at 07:54 on PC B. Code history shows a three-second reconnect delay in the older restore path. Imported-video support later added a full upload on resume, and monitor power sync placed panel-on after the media and layout restore. Main's active clip is 83,038,327 bytes. Windows events establish sleep timing only.
+- On PC resume, attempt USB reconnect immediately once Windows reports the monitor on. If a reconnect or sync fails, back off at 1, 2, 4, 8 and up to 10 seconds. Sync panel power before restoring media and widgets, returning to the power loop if a new transition supersedes the wake. Content recovery still uploads a local clip when needed. Debug console logs content restore duration.
+- Offline tests passed (26 workspace, 28 desktop, one hardware test ignored). Standalone Windows build passed in `target/background-reuse/release` while the active Lumien executable remained open. Next physical check: run the updated build, put the PC to sleep with Main active, and measure time to panel-on and moving video separately. Repeat with an embedded preset to isolate upload time. No LCD writes or sleep actions during this change.
+
+## Reuse active LCD background — 2026-11-14
+
+- Apply skips uploading or restarting a background when the current USB session already acknowledged activation of that filename. The session carries this state across worker handoffs and only records recovery activation after success. A fresh connection or PC resume starts without a confirmed background. Explicit background selection and replay still run the full activation path.
+- The saved Main video is 83,038,327 bytes (1,268 payload chunks). A repeated Apply can skip that transfer and send only the widget frame. Offline verification passed (26 workspace, 27 desktop, 16 frontend), plus the frontend and Windows standalone release builds. The reuse test covers the same filename, changed filename, unknown background, stale session, and explicit replay. Next TRYX check: apply Main twice in one session, compare elapsed times and playback continuity, then switch background and apply again. No LCD writes during this change.
+
+## Vertical memory bar — 2026-11-13
+
+- November 14: Added a muted gray track up to the 100% mark. The preview draws the track behind the current fill. The LCD layout sends a static track group before the fill group on the same row baselines, and telemetry updates only the foreground. Tests, CLI dry run and standalone Windows release build passed. On the physical LCD, the gray track and teal fill aligned at 75%. Text-only updates dropped the fill to 25% with the track still at full height. The test overlay was cleared and brightness readback remained at 30%.
+- Removed the RAM title from the preview and LCD layout. Both center the percentage under the bar. Browser check measured centered text at 7%, 62% and 100%. Updated CLI dry run, 68 offline tests, and standalone Windows release build passed. Physical alignment for the revised layout remains unchecked.
+- Added Memory bar to the editor and CLI layout loader. It shows used RAM as a percentage and a bottom-up fill with 32 steps. It uses the existing RAM telemetry and text-update tick. Size, color, and position save with the layout.
+- The first 3-column by 2-row CLI probe looked horizontal at 25%. The revised 1-column by 4-row card looked vertical at 75%, and a tag 300 text-only update reduced the fill to the bottom quarter while the 25% caption stayed below it. The test overlay was cleared, and display power readback stayed enabled at 30% brightness.
+- Offline checks passed: 26 workspace tests, 26 desktop tests (one hardware test ignored), 16 frontend tests, CLI build and layout dry run, TypeScript/Vite build, and standalone Windows release build. A simulated editor check verified a live 75% to 25% change and the Apply payload. Next physical check: apply the finished widget beside existing widgets and observe actual RAM changes.
+
+## CPU and GPU history widgets — 2026-11-13
+
+- Both history widgets now expose the saved Bold toggle. The editor uses Roboto weight 700 and Apply selects the firmware's `roboto-bold` font. Frontend build and tests and desktop tests passed. The eight block glyphs in the bold firmware face still need a physical check.
+- Added two widgets under Add to display. Each shows current load and up to 16 recent samples quantized to eight vertical block levels. Active editor and LCD consumers share the sampled history, with at most one new point per second per sensor. Samples clear across long gaps. The layout saves widget geometry and styling, not live samples.
+- The physical TRYX rendered all eight Roboto Regular block glyphs in an existing CLI layout frame. The user confirmed an alternating tall/short pattern after a tag 300 update to the same label. The CLI cleared the diagnostic overlay afterward, and brightness readback remained at 30%. The history widgets use this verified firmware font. The editor draws the same levels with CSS because the bundled Roboto font lacks the block glyphs.
+- GPU history uses existing NVIDIA NVML utilization when available. A missing GPU reading displays `--%` instead of entering a zero sample. No new GPU driver or data source.
+- Offline checks passed: 25 workspace tests, 26 desktop tests (one hardware test ignored), 15 frontend tests, TypeScript/Vite build, and standalone release build. Simulated desktop verified adding both widgets, displaying separate values and block heights, and sending both in the Apply payload. Next hardware check: apply both at their default widths, verify the full row and recent samples under changing load, then check sleep/wake.
+
+## Disk usage editor card — 2026-11-13
+
+- Added a Disk usage widget with a mounted-drive picker, used and free colors, font and size controls, and a four-row editor preview. Drive and color settings round-trip in Scene v2. Existing widgets retain their saved shape.
+- The preview and LCD worker share a per-drive sampler. It validates the drive letter, builds the Windows root path, and refreshes the cache through `GetDiskFreeSpaceExW` at most every 60 seconds. A slow drive query runs outside the telemetry loop. An unavailable reading shows `--` and a dark bar.
+- LCD Apply uses the Phase 1 label layout. The existing 1 Hz batch updates the free-space row, both bar segments and caption, while the title and colors stay fixed until Apply. The reconnect and sleep/wake paths use the existing saved frame and bindings.
+- The editor and LCD calculate the same step counts from bundled font glyph advances. Those advances are estimates of the firmware fonts. A panel measurement is still needed to confirm spacing, width and any overflow, especially on narrow cards.
+- Offline checks passed: 25 workspace tests, 25 desktop tests (one hardware test ignored), 14 frontend tests, workspace build, TypeScript/Vite build and standalone Windows release build. A simulated desktop run verified adding a card, reading live values, changing drives and font, and including the widget in the Apply payload. Phase 2 hardware rendering was not tested.
+- Next hardware check: apply the Disk usage card with a known drive, compare the free-space value to Explorer, and check again up to 60 seconds after copying a large file. Verify both bar endpoints with the CLI fixtures or test volumes, then confirm the card restores after sleep and disappears when switching to a layout without it. Do not fill the system drive for this test.
+
+## Disk usage card CLI experiment — 2026-11-13
+
+- Added `apply-bar` to `lumien-cli`. It encodes one experimental four-row group and prints the frame. Group 100 uses labels 101 (title), 102 (free space), 103 and 104 (used and free bar), and 105 (caption). Sample values are synthetic. The shared CLI traffic guard now also detects KANALI, Screen, Lumien, and other CLI processes.
+- Phase 1 preflight found one TRYX and no competing controller after the user exited Lumien. KANALI's stored brightness was 50%, and live readback was enabled at 30%. The experiment sends only overlay layout and label updates.
+- Default Roboto card acknowledged and showed on the physical LCD. At 59% to 19% used, four text-only updates moved the split with unchanged visible total width. The physical bar was all dark at 0% and all teal at 100%, with no visible end artifact. User confirmed title, free space, bar, then caption from top to bottom (line indices 0–3, `line_gap = 8`).
+- Roboto Regular at size 32 rendered 21, 22, 25, and 40 characters without reported clipping in a 600 px group. The bar kept growing, so no fit threshold or hardware glyph ratio was established. Flush spacing was visually acceptable in the sample but was not measured in pixels. Bundled preview-font M advances in em units are Roboto 0.873, Orbitron 0.928, and Bitcount Single 0.600. These are host font metrics, not LCD measurements. User opted to leave calibration pending.
+- `clear-widgets` returned OK and closed its handle. Live brightness readback was enabled at 30%, matching the preflight. No video, rotation, or display settings commands were sent.
+- Offline checks passed: 23 workspace tests, Rust debug build, 13 frontend tests, TypeScript/Vite build, and CLI dry runs for default and both empty-label cases. Phase 2 was not started. Next step, when requested: use a pixel reference on the panel to measure bar length for known counts in the three fonts before matching the editor preview.
+
 ## LCD brightness controls — 2026-11-13
 
 - The editor's LCD card reads the current brightness and offers a 0–100% slider with an explicit Set action. The tray's LCD brightness submenu offers 25%, 50%, 75%, and 100%. Successful changes update the visible editor.

@@ -96,6 +96,8 @@ fn print_usage() {
     eprintln!("  lumien-cli set-media <file_name>                  Switch active background video on display");
     eprintln!("  lumien-cli apply-widget [--dry-run] [options]     Apply one minimal supported widget to 2240x1080 canvas");
     eprintln!("         options: --x <u32> --y <u32> --text <str> --val <u32>");
+    eprintln!("  lumien-cli apply-bar [--dry-run] [--x X] [--y Y] [--width W] [--height H]");
+    eprintln!("         [--steps 1..500] [--used 0..100] [--font NAME] [--size 1..300] [--char ASCII]");
     eprintln!("  lumien-cli update-text <gid> <lid> <text> [--dry] Update label text dynamically at runtime (1 Hz)");
     eprintln!("  lumien-cli clear-widgets [--dry-run]              Clear all LVGL widgets from display overlay");
     eprintln!("  lumien-cli save-layout <file> [options]           Save a 2240x1080 layout to JSON (Scene v2)");
@@ -182,13 +184,116 @@ fn build_metric_group(gid: u32, x: u32, y: u32, width: u32, height: u32, title: 
     }
 }
 
-/// Exits when UDB.exe is running, to prevent USB packet interleaving with KANALI.
+fn build_bar_group(args: &[String]) -> Result<(LabelGroup, bool), String> {
+    let (mut x, mut y, mut width, mut height) = (100, 100, 600, 260);
+    let (mut steps, mut used, mut size) = (16, 59, 32);
+    let (mut font, mut glyph, mut dry_run) = ("roboto-regular", "M", false);
+    let mut args = args.iter().map(String::as_str);
+    while let Some(flag) = args.next() {
+        if flag == "--dry-run" {
+            dry_run = true;
+            continue;
+        }
+        let value = args.next().filter(|arg| !arg.starts_with("--"))
+            .ok_or_else(|| format!("{flag} requires a value"))?;
+        let field = match flag {
+            "--x" => &mut x,
+            "--y" => &mut y,
+            "--width" => &mut width,
+            "--height" => &mut height,
+            "--steps" => &mut steps,
+            "--used" => &mut used,
+            "--size" => &mut size,
+            "--font" => { font = value; continue; }
+            "--char" => { glyph = value; continue; }
+            _ => return Err(format!("Unknown apply-bar option: {flag}")),
+        };
+        *field = value.parse::<u32>().map_err(|_| format!("{flag} requires a non-negative integer"))?;
+    }
+    if !(1..=500).contains(&steps) || used > 100 {
+        return Err("Expected --steps 1..500 and --used 0..100".into());
+    }
+    if glyph.len() != 1 || !glyph.as_bytes()[0].is_ascii_graphic() {
+        return Err("--char requires one printable ASCII character".into());
+    }
+    if width == 0 || height == 0 || x.checked_add(width).is_none_or(|edge| edge > CANVAS_WIDTH)
+        || y.checked_add(height).is_none_or(|edge| edge > CANVAS_HEIGHT) {
+        return Err("Bar must fit within the 2240x1080 display".into());
+    }
+    let filled = (used * steps + 50) / 100;
+    let label = |id, line, order, text: String, fill: Option<u32>| Label {
+        label_id: id,
+        line,
+        order,
+        gap_left: 0,
+        background: if fill.is_some() { LabelBackground::Solid } else { LabelBackground::None },
+        background_color: fill.unwrap_or(0),
+        gradient_color: 0,
+        text_font: font.into(),
+        text_size: size,
+        text_color: fill.unwrap_or(0xffffff),
+        text,
+    };
+    let group = LabelGroup {
+        group_id: 100,
+        group_x: x,
+        group_y: y,
+        group_width: width,
+        group_height: height,
+        text_align: TextAlign::Left,
+        line_gap: 8,
+        labels: vec![
+            label(101, 0, 0, "DISK C:".into(), None),
+            label(102, 1, 0, format!("{} GB free", (100 - used) * 10), None),
+            label(103, 2, 0, glyph.repeat(filled as usize), Some(0x67e8d0)),
+            label(104, 2, 1, glyph.repeat((steps - filled) as usize), Some(0x394650)),
+            label(105, 3, 0, format!("{used}% used of 1 TB"), None),
+        ],
+    };
+    Ok((group, dry_run))
+}
+
+#[cfg(test)]
+mod bar_tests {
+    use super::*;
+
+    #[test]
+    fn bar_keeps_two_adjacent_labels_and_a_fixed_character_count() {
+        for (used, filled) in [("0", 0), ("59", 10), ("100", 17)] {
+            let args = ["--steps", "17", "--used", used, "--dry-run"].map(String::from);
+            let (group, dry_run) = build_bar_group(&args).unwrap();
+            let [title, value, used, free, caption] = group.labels.as_slice() else {
+                panic!("expected five card labels");
+            };
+            assert!(dry_run);
+            assert_eq!([title.line, value.line, used.line, free.line, caption.line], [0, 1, 2, 2, 3]);
+            assert_eq!((used.order, free.order, used.gap_left, free.gap_left), (0, 1, 0, 0));
+            assert_eq!((used.text.len(), free.text.len()), (filled, 17 - filled));
+            for part in [used, free] {
+                assert_eq!(part.background, LabelBackground::Solid);
+                assert_eq!(part.background_color, part.text_color);
+            }
+            assert!(encode_run_config_frame(&[group]).is_ok());
+        }
+    }
+
+    #[test]
+    fn bar_rejects_out_of_bounds_options() {
+        for (flag, value) in [("--used", "101"), ("--steps", "501"), ("--char", "é"), ("--x", "4294967295")] {
+            assert!(build_bar_group(&[flag.into(), value.into()]).is_err(), "{flag}");
+        }
+    }
+}
+
+/// Prevents command traffic from interleaving with another display controller.
 fn require_quiet_usb() {
-    let udb_pids = check_process("UDB.exe");
-    if !udb_pids.is_empty() {
-        eprintln!("[PRE-FLIGHT BLOCKER] UDB.exe (PID(s): {:?}) is running.", udb_pids);
-        eprintln!("Please close KANALI before testing to prevent USB packet interleaving.");
-        std::process::exit(2);
+    for name in ["KANALI.exe", "Screen.exe", "UDB.exe", "lumien-app.exe", "lumien-cli.exe"] {
+        let mut pids = check_process(name);
+        pids.retain(|&pid| pid != std::process::id());
+        if !pids.is_empty() {
+            eprintln!("[PRE-FLIGHT BLOCKER] Close {name} ({pids:?}) to prevent USB packet interleaving.");
+            std::process::exit(2);
+        }
     }
 }
 
@@ -368,10 +473,6 @@ fn main() {
 
         "display-power" => {
             require_quiet_usb();
-            if ["KANALI.exe", "Screen.exe", "lumien-app.exe"].iter().any(|name| !check_process(name).is_empty()) {
-                eprintln!("Close Lumien and KANALI before changing display power.");
-                std::process::exit(2);
-            }
             let result = (|| {
                 let mut dev = lumien_device::DisplaySession::open_first().map_err(|e| format!("Open display: {e:?}"))?;
                 let mut power = dev.display_power()?;
@@ -542,6 +643,33 @@ fn main() {
             send_usb_frame(&frame, "apply_widget_run_config");
         }
 
+        "apply-bar" => {
+            let result = (|| {
+                let (group, dry_run) = build_bar_group(&args[2..])?;
+                let frame = encode_run_config_frame(std::slice::from_ref(&group))
+                    .map_err(|e| format!("Geometry/encoding validation failed: {e:?}"))?;
+                println!("=== Lumien Apply Bar (Tag 201 RunConfigPb) ===");
+                println!("Target coordinates: ({}, {}) | Dimensions: {} x {} px", group.group_x, group.group_y, group.group_width, group.group_height);
+                println!("Group #100 | Used #103: {} chars | Free #104: {} chars", group.labels[2].text.len(), group.labels[3].text.len());
+                println!("Wire Frame Encoded: {} bytes (Tag 201 run_config)", frame.len());
+                print!("  Hex: ");
+                for b in &frame {
+                    print!("{b:02x} ");
+                }
+                println!();
+                if dry_run {
+                    println!("\n[DRY-RUN] Geometry validated within 2240x1080. No USB write performed.");
+                } else {
+                    send_usb_frame(&frame, "apply_bar_run_config");
+                }
+                Ok::<(), String>(())
+            })();
+            if let Err(e) = result {
+                eprintln!("[ERROR] {e}");
+                std::process::exit(1);
+            }
+        }
+
         "update-text" => {
             if args.len() < 5 {
                 eprintln!("Usage: lumien-cli update-text <group_id> <label_id> <text> [--dry-run]");
@@ -705,9 +833,8 @@ fn main() {
             for (idx, w) in scene.widgets.iter().enumerate() {
                 if !w.visible { continue; }
                 // Gate 2 / Gate 9: Reject unsupported widgets on hardware
-                if w.kind != "Metric value" && w.kind != "Text" {
+                if !matches!(w.kind.as_str(), "Metric value" | "Text" | "Memory bar") {
                     eprintln!("[ERROR] Unsupported widget kind '{}' on hardware.", w.kind);
-                    eprintln!("        Only 'Metric value' and 'Text' are supported by device LVGL engine.");
                     std::process::exit(1);
                 }
                 let gid = 100 + (idx as u32 * 10);
@@ -716,7 +843,15 @@ fn main() {
                 if !w.value.is_finite() || w.value < 0.0 || w.value > if is_network(&w.binding) { 9_007_199_254_740_991.0 } else { 100.0 } {
                     eprintln!("[ERROR] Invalid metric fallback value"); std::process::exit(1);
                 }
-                let group = if w.kind == "Metric value" {
+                let group = if w.kind == "Memory bar" {
+                    let mut group = LabelGroup {
+                        group_id: gid, group_x: w.x, group_y: w.y, group_width: w.width, group_height: w.height,
+                        text_align: TextAlign::Center, line_gap: 0, labels: Vec::new(),
+                    };
+                    lumien_protocol::memory_bar::labels(&mut group, w.font_size, color, Some(w.value));
+                    groups.push(lumien_protocol::memory_bar::track_group(&group));
+                    group
+                } else if w.kind == "Metric value" {
                     let (text, unit) = format_metric(&w.binding, Some(w.value));
                     let mut group = build_metric_group(gid, w.x, w.y, w.width, w.height, &w.text, &text, &w.color);
                     let val_size = ((w.font_size as f32 * 1.65).round() as u32).clamp(16, 220);
