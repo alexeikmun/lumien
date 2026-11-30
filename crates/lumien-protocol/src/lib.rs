@@ -453,21 +453,27 @@ pub fn encode_file_transmit_begin_frame(file_name: &str, file_size: u32) -> Vec<
 
 /// Encodes a complete FileTransmitDataPb frame (ReqPackagePb tag 401).
 pub fn encode_file_transmit_data_frame(chunk: &[u8]) -> Vec<u8> {
+    let mut frame = Vec::new();
+    encode_file_transmit_data_into(chunk, &mut frame);
+    frame
+}
+
+pub fn encode_file_transmit_data_into(chunk: &[u8], frame: &mut Vec<u8>) {
     // Field 1 contains the chunk. Size its enclosing message before copying the bytes.
     let length_bits = usize::BITS - chunk.len().leading_zeros();
     let length_bytes = length_bits.max(1).div_ceil(7) as usize;
     let inner_len = 1 + length_bytes + chunk.len();
 
-    let mut frame = Vec::with_capacity(FRAME_HEADER_LEN + 16 + inner_len);
+    frame.clear();
+    frame.reserve(FRAME_HEADER_LEN + 16 + inner_len);
     frame.extend_from_slice(&FRAME_MAGIC);
     frame.extend_from_slice(&[0; 4]);
-    encode_length_delimited(1, &[0x08, 0x01], &mut frame);
-    encode_tag(401, 2, &mut frame);
-    encode_varint(inner_len as u64, &mut frame);
-    encode_length_delimited(1, chunk, &mut frame);
+    encode_length_delimited(1, &[0x08, 0x01], frame);
+    encode_tag(401, 2, frame);
+    encode_varint(inner_len as u64, frame);
+    encode_length_delimited(1, chunk, frame);
     let payload_len = (frame.len() - FRAME_HEADER_LEN) as u32;
     frame[4..FRAME_HEADER_LEN].copy_from_slice(&payload_len.to_le_bytes());
-    frame
 }
 
 /// Encodes a complete FileTransmitEndPb frame (ReqPackagePb tag 402) with CRC32C.
@@ -553,6 +559,10 @@ pub enum DeviceResponse {
 /// Parses any incoming response frame from Bulk IN endpoint 0x81.
 pub fn parse_device_response(frame_bytes: &[u8]) -> Result<DeviceResponse, ProtocolError> {
     let (payload, _) = decode_frame(frame_bytes)?;
+    parse_device_response_payload(payload)
+}
+
+pub fn parse_device_response_payload(payload: &[u8]) -> Result<DeviceResponse, ProtocolError> {
     let mut offset = 0;
     let mut version = 0;
     let mut ok = false;
@@ -739,7 +749,11 @@ pub struct DeviceAck {
 
 /// Parses a 20-byte response frame from Bulk IN endpoint 0x81.
 pub fn parse_response_frame(frame_bytes: &[u8]) -> Result<DeviceAck, ProtocolError> {
-    match parse_device_response(frame_bytes)? {
+    parse_ack_payload(decode_frame(frame_bytes)?.0)
+}
+
+pub fn parse_ack_payload(payload: &[u8]) -> Result<DeviceAck, ProtocolError> {
+    match parse_device_response_payload(payload)? {
         DeviceResponse::Ack(ack) => Ok(ack),
         _ => Err(ProtocolError::InvalidResponse),
     }

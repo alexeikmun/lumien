@@ -170,7 +170,7 @@ pub fn play_prepared(
     for frame in clear.into_iter().chain([lumien_protocol::encode_work_config_frame(filename)]) {
         dev.write_frame(&frame, Duration::from_secs(5)).map_err(|e| format!("Playback write: {e:?}"))?;
         let payload = dev.read_frame(Duration::from_secs(5)).map_err(|e| format!("Playback response: {e:?}"))?;
-        let ack = lumien_protocol::parse_response_frame(&lumien_protocol::encode_frame(&payload)).map_err(|e| format!("Playback ACK: {e:?}"))?;
+        let ack = lumien_protocol::parse_ack_payload(&payload).map_err(|e| format!("Playback ACK: {e:?}"))?;
         if !ack.ok { return Err("Display rejected video playback".into()); }
     }
     Ok(())

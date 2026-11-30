@@ -72,7 +72,7 @@ pub fn remember_layout(app: tauri::AppHandle, files: tauri::State<'_, LayoutFile
     register(&app, &files, &path)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn list_layouts(app: tauri::AppHandle, files: tauri::State<'_, LayoutFiles>) -> Result<Vec<LayoutOption>, String> {
     let directory = app.path().app_config_dir().map_err(|e| e.to_string())?;
     let catalog = directory.join("layout-catalog.json");

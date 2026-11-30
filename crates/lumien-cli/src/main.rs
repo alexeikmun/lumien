@@ -583,8 +583,7 @@ fn main() {
                     std::process::exit(1);
                 }
             };
-            let total = lumien_protocol::encode_frame(&rsp);
-            match parse_response_frame(&total) {
+            match lumien_protocol::parse_ack_payload(&rsp) {
                 Ok(ack) if ack.ok => println!(">>> SUCCESS: Solid color #{} active on display!", clean),
                 _ => eprintln!("[WARNING] Device did not return OK for activate."),
             }

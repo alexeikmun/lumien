@@ -562,7 +562,7 @@ impl DisplaySession {
         self.write_frame(&lumien_protocol::encode_get_user_config_frame(), timeout)
             .map_err(|e| format!("Read display settings write: {e:?}"))?;
         let payload = self.read_frame(timeout).map_err(|e| format!("Read display settings: {e:?}"))?;
-        match lumien_protocol::parse_device_response(&lumien_protocol::encode_frame(&payload)) {
+        match lumien_protocol::parse_device_response_payload(&payload) {
             Ok(DeviceResponse::DisplayPower(power)) => Ok(power),
             Ok(DeviceResponse::Error { code, why }) => Err(format!("Read display settings rejected: {code} {why}").trim_end().into()),
             other => Err(format!("Invalid display settings response: {other:?}")),
@@ -574,7 +574,7 @@ impl DisplaySession {
         self.write_frame(&lumien_protocol::encode_display_power_frame(power.enabled, power.brightness), timeout)
             .map_err(|e| format!("Display power write: {e:?}"))?;
         let payload = self.read_frame(timeout).map_err(|e| format!("Display power response: {e:?}"))?;
-        match lumien_protocol::parse_device_response(&lumien_protocol::encode_frame(&payload)) {
+        match lumien_protocol::parse_device_response_payload(&payload) {
             Ok(DeviceResponse::Ack(ack)) if ack.ok => Ok(()),
             Ok(DeviceResponse::Error { code, why }) => Err(format!("Display power change rejected: {code} {why}").trim_end().into()),
             other => Err(format!("Invalid display power response: {other:?}")),
@@ -610,8 +610,8 @@ fn transmit_file_with(
     mut data: impl Read,
     mut transact: impl FnMut(&[u8]) -> Result<Vec<u8>, DeviceError>,
 ) -> Result<(), DeviceError> {
-    let mut exchange = |frame: Vec<u8>, stage: &str| -> Result<(), DeviceError> {
-        match lumien_protocol::parse_device_response(&lumien_protocol::encode_frame(&transact(&frame)?))? {
+    let mut exchange = |frame: &[u8], stage: &str| -> Result<(), DeviceError> {
+        match lumien_protocol::parse_device_response_payload(&transact(frame)?)? {
             lumien_protocol::DeviceResponse::Ack(ack) if ack.ok => Ok(()),
             lumien_protocol::DeviceResponse::Error { code, why } => Err(DeviceError::Rejected(format!("{stage}: {code} {why}").trim().to_string())),
             _ => Err(DeviceError::Rejected(format!("{stage}: not acknowledged"))),
@@ -621,16 +621,18 @@ fn transmit_file_with(
     let mut buffer = vec![0; CHUNK_SIZE.min(size as usize)];
     let mut remaining = size as usize;
     let mut crc = 0;
-    exchange(lumien_protocol::encode_file_transmit_begin_frame(file_name, size), "begin")?;
+    let mut frame = Vec::new();
+    exchange(&lumien_protocol::encode_file_transmit_begin_frame(file_name, size), "begin")?;
     while remaining != 0 {
         let len = remaining.min(buffer.len());
         let chunk = &mut buffer[..len];
         data.read_exact(chunk).map_err(|e| DeviceError::MediaRead(e.kind()))?;
         crc = lumien_protocol::extend_crc32c(crc, chunk);
-        exchange(lumien_protocol::encode_file_transmit_data_frame(chunk), "data")?;
+        lumien_protocol::encode_file_transmit_data_into(chunk, &mut frame);
+        exchange(&frame, "data")?;
         remaining -= len;
     }
-    exchange(lumien_protocol::encode_file_transmit_end_frame("media", crc), "end")
+    exchange(&lumien_protocol::encode_file_transmit_end_frame("media", crc), "end")
 }
 
 fn take_session_frame(buffered: &mut Vec<u8>) -> Result<Option<Vec<u8>>, DeviceError> {

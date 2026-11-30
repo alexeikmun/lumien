@@ -15,7 +15,7 @@ export function historyReducer(state: History, action: Action): History {
   }
   if (action.type === 'commit') {
     const before = action.before ?? state.scene;
-    if (JSON.stringify(before) === JSON.stringify(action.scene)) return state;
+    if (before === action.scene || JSON.stringify(before) === JSON.stringify(action.scene)) return state;
     return { scene: action.scene, past: [...state.past.slice(-79), before], future: [] };
   }
   if (action.type === 'undo' && state.past.length) return {
@@ -58,7 +58,7 @@ export function moveWidgets(scene: Scene, ids: ReadonlySet<string>, dx: number, 
 
 export function takeStartupScene(pending: { current: Scene | null }, current: Scene, ready: boolean): Scene | null {
   const restored = pending.current;
-  if (restored && JSON.stringify(restored) !== JSON.stringify(current)) pending.current = null;
+  if (restored && restored !== current && JSON.stringify(restored) !== JSON.stringify(current)) pending.current = null;
   if (!ready || !pending.current) return null;
   pending.current = null;
   return restored;

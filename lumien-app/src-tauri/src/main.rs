@@ -22,7 +22,7 @@ use lumien_telemetry::{DiskSampler, NetworkSampler, NetworkRates, drive_letter, 
 use lumien_device::{enumerate_devices, DisplaySession};
 use lumien_protocol::{
     encode_batch_label_update_frame, encode_clear_run_config_frame, encode_run_config_frame,
-    parse_response_frame, GroupLabelUpdate, Label, LabelBackground, LabelGroup, LabelTextUpdate,
+    parse_ack_payload, GroupLabelUpdate, Label, LabelBackground, LabelGroup, LabelTextUpdate,
     TextAlign, CANVAS_HEIGHT, CANVAS_WIDTH,
 };
 use serde::{Deserialize, Serialize};
@@ -463,7 +463,7 @@ fn get_device_status() -> Result<String, String> {
     }
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum Sensor {
     CpuLoad,
@@ -792,7 +792,7 @@ fn activate_media(dev: &mut DisplaySession, file_name: &str) -> Result<(), Strin
     })?;
     log_usb!("READ", &format!("WorkConfig ACK ({} bytes) in {:?} | Hex: {}", payload.len(), t0.elapsed(),
         hex_preview(&payload[..std::cmp::min(16, payload.len())])));
-    let ack = parse_response_frame(&lumien_protocol::encode_frame(&payload)).map_err(|e| format!("Invalid ACK: {:?}", e))?;
+    let ack = parse_ack_payload(&payload).map_err(|e| format!("Invalid ACK: {:?}", e))?;
     if !ack.ok {
         log_usb!("WARN", "Device rejected work config command.");
         return Err("Device rejected work config command.".to_string());
@@ -1046,7 +1046,7 @@ fn send_run_config(dev: &mut DisplaySession, frame: &[u8]) -> Result<(), Transfe
     })?;
     log_usb!("READ", &format!("RunConfig ({} bytes) ACK ({} bytes) in {:?} | Hex: {}", frame.len(), payload.len(), t0.elapsed(),
         hex_preview(&payload[..std::cmp::min(16, payload.len())])));
-    let ack = parse_response_frame(&lumien_protocol::encode_frame(&payload))
+    let ack = parse_ack_payload(&payload)
         .map_err(|e| Transfer::Failed(format!("Invalid response frame: {:?}", e)))?;
     if !ack.ok {
         log_usb!("WARN", "Device rejected layout frame.");
@@ -1107,10 +1107,14 @@ fn run_sync_worker(stop: &AtomicBool, mut dev: Option<LiveDisplay>, restore: &Re
     let binding_keys: Vec<_> = restore.bindings.iter().map(|binding| {
         binding.disk.is_none().then(|| Sensor::for_binding(&binding.sensor))
     }).collect();
-    let keys: Vec<_> = binding_keys.iter().flatten().copied().collect();
-    let history_keys: Vec<_> = restore.bindings.iter().zip(&binding_keys)
+    let mut keys: Vec<_> = binding_keys.iter().flatten().copied().collect();
+    keys.sort_unstable();
+    keys.dedup();
+    let mut history_keys: Vec<_> = restore.bindings.iter().zip(&binding_keys)
         .filter_map(|(binding, key)| key.filter(|_| binding.history_title.is_some()))
         .collect();
+    history_keys.sort_unstable();
+    history_keys.dedup();
     while !stop.load(Ordering::SeqCst) {
         let state = monitor_power::state();
         if state.resumes != seen_resumes {
@@ -1208,7 +1212,7 @@ fn run_sync_worker(stop: &AtomicBool, mut dev: Option<LiveDisplay>, restore: &Re
         let result = session.write_frame(&update_frame, Duration::from_millis(500))
             .map_err(|e| format!("write: {:?}", e))
             .and_then(|_| session.read_frame(Duration::from_millis(500)).map_err(|e| format!("ACK read: {:?}", e)))
-            .and_then(|p| match parse_response_frame(&lumien_protocol::encode_frame(&p)) {
+            .and_then(|p| match parse_ack_payload(&p) {
                 Ok(ack) if ack.ok => Ok(p.len()),
                 other => Err(format!("ACK rejected/invalid: {:?}", other)),
             });

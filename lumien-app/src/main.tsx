@@ -1,4 +1,4 @@
-import { useRef, useState, useEffect, useMemo, useReducer, type CSSProperties } from 'react';
+import { useRef, useState, useEffect, useEffectEvent, useMemo, useReducer, type CSSProperties } from 'react';
 import { listen } from '@tauri-apps/api/event';
 import coolingDelivery from './assets/presets/default_01.png';
 import migration from './assets/presets/default_02.png';
@@ -933,41 +933,41 @@ function App() {
     return () => window.removeEventListener('beforeunload', warn);
   }, [dirty]);
 
-  useEffect(() => {
-    function key(e: KeyboardEvent) {
-      if (pending || fileBusy || gesture.current) return;
-      const mod = e.ctrlKey || e.metaKey, k = e.key.toLowerCase();
-      if (mod && (k === 's' || k === 'n')) {
-        e.preventDefault();
-        if (k === 's') void save(e.shiftKey);
-        else newLayout();
-        return;
-      }
-      if ((e.target as HTMLElement).closest('input,textarea,select,[contenteditable]')) return;
-      if (mod && k === 'z') { e.preventDefault(); e.shiftKey ? redo() : undo(); return; }
-      if (mod && k === 'y') { e.preventDefault(); redo(); return; }
-      if (mod && k === 'd') { e.preventDefault(); duplicate(); return; }
-      if (mod && (k === '=' || k === '+')) { e.preventDefault(); setZoom(z => Math.min(5, z * 1.25)); return; }
-      if (mod && k === '-') { e.preventDefault(); setZoom(z => Math.max(0.25, z / 1.25)); return; }
-      if (mod && k === '0') { e.preventDefault(); setZoom(1); setPan({ x: 0, y: 0 }); return; }
-      if (e.key === 'Escape') { select(null); return; }
-      if (!selection.length) return;
-      if (e.key === 'Delete' || e.key === 'Backspace') { e.preventDefault(); remove(); return; }
-      const n = e.shiftKey ? 10 : 1;
-      const d: Record<string, [number, number]> = {
-        ArrowLeft: [-n, 0],
-        ArrowRight: [n, 0],
-        ArrowUp: [0, -n],
-        ArrowDown: [0, n],
-      };
-      if (d[e.key]) {
-        e.preventDefault();
-        commit(moveWidgets(scene, selected, ...d[e.key]));
-      }
+  const key = useEffectEvent((e: KeyboardEvent) => {
+    if (pending || fileBusy || gesture.current) return;
+    const mod = e.ctrlKey || e.metaKey, k = e.key.toLowerCase();
+    if (mod && (k === 's' || k === 'n')) {
+      e.preventDefault();
+      if (k === 's') void save(e.shiftKey);
+      else newLayout();
+      return;
     }
+    if ((e.target as HTMLElement).closest('input,textarea,select,[contenteditable]')) return;
+    if (mod && k === 'z') { e.preventDefault(); e.shiftKey ? redo() : undo(); return; }
+    if (mod && k === 'y') { e.preventDefault(); redo(); return; }
+    if (mod && k === 'd') { e.preventDefault(); duplicate(); return; }
+    if (mod && (k === '=' || k === '+')) { e.preventDefault(); setZoom(z => Math.min(5, z * 1.25)); return; }
+    if (mod && k === '-') { e.preventDefault(); setZoom(z => Math.max(0.25, z / 1.25)); return; }
+    if (mod && k === '0') { e.preventDefault(); setZoom(1); setPan({ x: 0, y: 0 }); return; }
+    if (e.key === 'Escape') { select(null); return; }
+    if (!selection.length) return;
+    if (e.key === 'Delete' || e.key === 'Backspace') { e.preventDefault(); remove(); return; }
+    const n = e.shiftKey ? 10 : 1;
+    const d: Record<string, [number, number]> = {
+      ArrowLeft: [-n, 0],
+      ArrowRight: [n, 0],
+      ArrowUp: [0, -n],
+      ArrowDown: [0, n],
+    };
+    if (d[e.key]) {
+      e.preventDefault();
+      commit(moveWidgets(scene, selected, ...d[e.key]));
+    }
+  });
+  useEffect(() => {
     window.addEventListener('keydown', key);
     return () => window.removeEventListener('keydown', key);
-  });
+  }, []);
 
   const docLocked = fileBusy || !!pending;
   const canvasBg = showCanvasBg && scene.bgType === 'solid' ? solidColor : '#000000';
@@ -1380,7 +1380,7 @@ function App() {
               }}
             >
               {grid && <div className="grid-overlay" />}
-              {scene.widgets
+              {previewScene.widgets
                 .filter((a) => a.visible)
                 .map((v) => (
                   <div
@@ -1401,7 +1401,7 @@ function App() {
                       viewport.current!.setPointerCapture(e.pointerId);
                     }}
                   >
-                    <Preview w={previewScene.widgets.find(a => a.id === v.id)!} readings={readings}
+                    <Preview w={v} readings={readings}
                       cpuTempStatus={cpuTempStatus} disk={diskReadings[v.drive ?? diskDefaults.drive]} histories={histories} />
                     {w?.id === v.id && !v.locked && (
                       <button
