@@ -2,10 +2,9 @@
 
 **Lumien** is an independent, open-source Windows 11 desktop application for controlling the **TRYX Panorama SE ARGB 360 LCD display**.
 
-Designed as a modern, lightweight, and clean alternative to the proprietary TRYX KANALI software stack, Lumien will be built with:
+Designed as a modern, lightweight, and clean alternative to the proprietary TRYX KANALI software stack, Lumien is built entirely in Rust:
 - **Core / Protocol / Device Layer**: Rust, communicating natively with the display via Windows in-box USB printing driver (`usbprint.sys`).
-- **Desktop Application Shell**: Tauri (latest stable), with WebView2.
-- **Frontend**: React + TypeScript.
+- **Desktop Application**: Native Windows GPUI (`gpui-kit` v0.13.0) with system tray integration and zero WebView/JS runtime.
 
 ---
 

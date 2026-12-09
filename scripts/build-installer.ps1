@@ -7,12 +7,12 @@ if (-not $makensis) {
     throw "makensis.exe not found. Install NSIS before packaging."
 }
 
-$version = (Get-Content "lumien-app\src-tauri\Cargo.toml" | Select-String '^version\s*=\s*"(.*)"').Matches.Groups[1].Value
+$version = (Get-Content "crates\lumien\Cargo.toml" | Select-String '^version\s*=\s*"(.*)"').Matches.Groups[1].Value
 if (-not $version) { throw "Lumien version missing from Cargo.toml." }
 
-# Build desktop release binary (runs frontend build + embeds assets)
-Write-Host "Building desktop release binary via Tauri..."
-pnpm --dir lumien-app tauri build --no-bundle
+# Build native GPUI desktop release binary
+Write-Host "Building desktop release binary..."
+cargo build --release -p lumien
 if ($LASTEXITCODE -ne 0) { throw "Desktop release build failed ($LASTEXITCODE)." }
 
 Write-Host "Building CLI release binary..."
@@ -27,14 +27,14 @@ Write-Host "Building NSIS installer..."
 if ($LASTEXITCODE -ne 0) { throw "Installer build failed ($LASTEXITCODE)." }
 
 # Copy standalone binaries
-Copy-Item -Path "lumien-app\src-tauri\target\release\lumien-app.exe" -Destination "releases\download\lumien-app.exe" -Force
-Copy-Item -Path "lumien-app\src-tauri\target\release\lumien-app.exe" -Destination "releases\download\lumien_${version}_x64.exe" -Force
+Copy-Item -Path "target\release\lumien.exe" -Destination "releases\download\lumien.exe" -Force
+Copy-Item -Path "target\release\lumien.exe" -Destination "releases\download\lumien_${version}_x64.exe" -Force
 if (Test-Path "target\release\lumien-cli.exe") {
     Copy-Item -Path "target\release\lumien-cli.exe" -Destination "releases\download\lumien-cli.exe" -Force
 }
 
 # Create zip bundle
-Compress-Archive -Path "lumien-app\src-tauri\target\release\lumien-app.exe", "README.md" -DestinationPath "releases\download\lumien-v${version}-windows-x64.zip" -Force
+Compress-Archive -Path "target\release\lumien.exe", "README.md" -DestinationPath "releases\download\lumien-v${version}-windows-x64.zip" -Force
 
 # Update SHA256 hashes
 $sha256 = [System.Security.Cryptography.SHA256]::Create()

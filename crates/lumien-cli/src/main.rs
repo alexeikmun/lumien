@@ -1,5 +1,4 @@
-#[path = "../../../lumien-app/src-tauri/src/youtube.rs"]
-mod youtube;
+use lumien_core::youtube;
 use lumien_device::{enumerate_devices, PanoramaDevice};
 use lumien_protocol::{
     encode_batch_label_update_frame, encode_brightness_frame, encode_clear_run_config_frame,
@@ -12,11 +11,6 @@ use std::env;
 use std::fs;
 use std::time::{Duration, Instant};
 use lumien_telemetry::{NetworkSampler, format_rate, format_metric, is_network};
-
-#[link(name = "kernel32")]
-extern "system" {
-    fn WaitForSingleObject(handle: *mut std::ffi::c_void, milliseconds: u32) -> u32;
-}
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct LayoutWidget {
@@ -287,7 +281,7 @@ mod bar_tests {
 
 /// Prevents command traffic from interleaving with another display controller.
 fn require_quiet_usb() {
-    for name in ["KANALI.exe", "Screen.exe", "UDB.exe", "lumien-app.exe", "lumien-cli.exe"] {
+    for name in ["KANALI.exe", "Screen.exe", "UDB.exe", "lumien-app.exe", "lumien.exe", "lumien-cli.exe"] {
         let mut pids = check_process(name);
         pids.retain(|&pid| pid != std::process::id());
         if !pids.is_empty() {
@@ -538,7 +532,7 @@ fn main() {
             println!("=== Lumien Set Solid Color Background: #{} ===", clean);
 
             // Read solid color bytes from scratch/swatches or generate
-            let swatch_path = format!("lumien-app/src-tauri/assets/swatches/solid_{}.h264_2240x1080", clean);
+            let swatch_path = format!("crates/lumien-core/assets/swatches/solid_{}.h264_2240x1080", clean);
             let data = match fs::read(&swatch_path) {
                 Ok(bytes) => bytes,
                 Err(_) => {

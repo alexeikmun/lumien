@@ -28,8 +28,8 @@ VIAddVersionKey "ProductVersion" "${VERSION}"
 
 ; Interface Settings
 !define MUI_ABORTWARNING
-!define MUI_ICON "lumien-app\src-tauri\icons\icon.ico"
-!define MUI_UNICON "lumien-app\src-tauri\icons\icon.ico"
+!define MUI_ICON "crates\lumien\assets\icon.ico"
+!define MUI_UNICON "crates\lumien\assets\icon.ico"
 
 ; Pages
 !insertmacro MUI_PAGE_WELCOME
@@ -37,7 +37,7 @@ VIAddVersionKey "ProductVersion" "${VERSION}"
 !insertmacro MUI_PAGE_INSTFILES
 
 ; Finish page with option to run
-!define MUI_FINISHPAGE_RUN "$INSTDIR\lumien-app.exe"
+!define MUI_FINISHPAGE_RUN "$INSTDIR\lumien.exe"
 !define MUI_FINISHPAGE_RUN_TEXT "Launch Lumien"
 !insertmacro MUI_PAGE_FINISH
 
@@ -51,13 +51,14 @@ VIAddVersionKey "ProductVersion" "${VERSION}"
 ; Installer Section
 Section "Lumien" SecLumien
     DetailPrint "Closing running Lumien instances..."
-    nsExec::Exec 'taskkill /F /IM lumien-app.exe'
+    nsExec::Exec 'taskkill /F /IM lumien.exe'
 
     SetOutPath "$INSTDIR"
-    File "lumien-app\src-tauri\target\release\lumien-app.exe"
+    Delete "$INSTDIR\lumien-app.exe"
+    File "target\release\lumien.exe"
     File /nonfatal "target\release\lumien-cli.exe"
     File "README.md"
-    File /oname=icon.ico "lumien-app\src-tauri\icons\icon.ico"
+    File /oname=icon.ico "crates\lumien\assets\icon.ico"
 
     ; Store installation folder
     WriteRegStr HKCU "Software\Alexis\Lumien" "InstallLocation" "$INSTDIR"
@@ -67,14 +68,20 @@ Section "Lumien" SecLumien
 
     ; Create Start Menu shortcut
     CreateDirectory "$SMPROGRAMS\Lumien"
-    CreateShortcut "$SMPROGRAMS\Lumien\Lumien.lnk" "$INSTDIR\lumien-app.exe" "" "$INSTDIR\icon.ico" 0
+    CreateShortcut "$SMPROGRAMS\Lumien\Lumien.lnk" "$INSTDIR\lumien.exe" "" "$INSTDIR\icon.ico" 0
     CreateShortcut "$SMPROGRAMS\Lumien\Uninstall.lnk" "$INSTDIR\uninstall.exe"
 
     ; Create Desktop shortcut
-    CreateShortcut "$DESKTOP\Lumien.lnk" "$INSTDIR\lumien-app.exe" "" "$INSTDIR\icon.ico" 0
+    CreateShortcut "$DESKTOP\Lumien.lnk" "$INSTDIR\lumien.exe" "" "$INSTDIR\icon.ico" 0
 
     ; Write Add/Remove Programs registry entries
-    WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "Lumien" '"$INSTDIR\lumien-app.exe" --autostart'
+    WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "Lumien" '"$INSTDIR\lumien.exe" --autostart'
+    ; Migrate legacy elevated autostart task (lumien-app.exe / lumien-desktop.exe -> lumien.exe)
+    nsExec::Exec 'cmd.exe /C schtasks /Query /TN "Lumien" /XML | findstr /I "lumien-app.exe lumien-desktop.exe"'
+    Pop $0
+    StrCmp $0 0 0 +3
+    DetailPrint "Migrating elevated autostart task to lumien.exe..."
+    ExecShellWait "runas" "$INSTDIR\lumien.exe" "--register-autostart" SW_HIDE
     WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\Lumien" "DisplayName" "Lumien"
     WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\Lumien" "DisplayVersion" "${VERSION}"
     WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\Lumien" "Publisher" "Alexis"
@@ -95,9 +102,11 @@ SectionEnd
 ; Uninstaller Section
 Section "Uninstall"
     DetailPrint "Closing running Lumien instances..."
+    nsExec::Exec 'taskkill /F /IM lumien.exe'
     nsExec::Exec 'taskkill /F /IM lumien-app.exe'
 
     ; Remove files
+    Delete "$INSTDIR\lumien.exe"
     Delete "$INSTDIR\lumien-app.exe"
     Delete "$INSTDIR\lumien-cli.exe"
     Delete "$INSTDIR\README.md"

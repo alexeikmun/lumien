@@ -5,4 +5,6 @@ members = [
     "crates/lumien-device",
     "crates/lumien-cli",
     "crates/lumien-telemetry",
+    "crates/lumien-core",
+    "crates/lumien",
 ]

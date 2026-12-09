@@ -11,7 +11,7 @@ Follow lazy senior developer principles (**Ponytail mode**):
 2. **Stdlib / Platform Native First**: Use standard library and Windows in-box APIs before adding crates.
    - Transport uses native Win32 `usbprint.sys` via `CreateFileW` / `OVERLAPPED` FFI.
    - Framing and Protobuf codec use zero-dependency hand-written varint parsers.
-3. **CLI Before UI**: Every protocol command must be independently exercised and validated in `lumien-cli` before exposing it to Tauri.
+3. **CLI Before UI**: Every protocol command must be independently exercised and validated in `lumien-cli` before exposing it to `lumien`.
 4. **Hardware Safety**:
    - Liquid cooler pump and fan curves are strictly **out of scope** to prevent thermal damage.
    - Touch only display backlight (`DisplayConfigPb`), orientation, and media playback.
@@ -29,10 +29,13 @@ lumien/
 ├── crates/
 │   ├── lumien-protocol/             # Symmetrical 8-byte container + Protobuf codec
 │   │   ├── Cargo.toml
-│   │   └── src/lib.rs               # Pure Rust framing, varint codec, 7/7 unit tests
+│   │   └── src/lib.rs               # Pure Rust framing, varint codec
 │   ├── lumien-device/               # Win32 asynchronous USB Bulk transport
 │   │   ├── Cargo.toml
 │   │   └── src/lib.rs               # SetupAPI enumeration, CreateFileW, ReadFile/WriteFile
+│   ├── lumien-telemetry/            # Host CPU/GPU/RAM/Net/Disk metric sampling
+│   ├── lumien-core/                 # Shared scene model, presets, layout storage, USB sync worker
+│   ├── lumien/                      # Native Windows GPUI desktop app (gpui-kit v0.13.0)
 │   └── lumien-cli/                  # Diagnostic and hardware verification CLI
 │       ├── Cargo.toml
 │       └── src/main.rs              # probe, check-prereqs, get-info, auth, set-brightness
@@ -96,7 +99,6 @@ All USB transfers share an 8-byte framing prefix:
   - `rtk cargo build --release`
   - `rtk git status`
   - `rtk git diff`
-- **Package Manager**: Always use `pnpm` for all frontend JS/TS dependencies. Do not use `npm` or `yarn`.
 
 ### Running the Diagnostic CLI
 
@@ -137,6 +139,6 @@ All USB transfers share an 8-byte framing prefix:
   - Proved all media transcoded to Annex B Raw H.264 Main@L4.1 (`.h264_2240x1080`); in-box FFmpeg bitstream-compatible.
   - Traced wire file transfer pipeline (`FileTransmitBeginPb`, `FileTransmitDataPb`, `FileTransmitEndPb`).
   - Mapped curved display geometry ($2240 \times 1080$, L-shaped 90° bend zone $X \in [1060, 1180]$) and authored editor architecture.
-- [ ] **Phase 6**: Scaffolding Lumien Tauri Application:
-  - Tauri v2 + React 19 + TypeScript frontend.
-  - Native Rust backend commands without exposing arbitrary USB/shell writes.
+- [x] **Phase 6**: Production Native Desktop Application (`crates/lumien-core` + `crates/lumien`):
+  - Pure Rust GPUI (`gpui-kit` v0.13.0) desktop editor + system tray controller.
+  - Shared `lumien-core` worker and layout engine without WebView/Tauri/JS runtime.
