@@ -9,8 +9,13 @@ use lumien::theme::apply_lumien_theme;
 use lumien::tray::{hide_hwnd, show_hwnd, TrayCommand, TrayHost};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::path::PathBuf;
-use std::sync::{mpsc, Arc};
-use std::time::Duration;
+use std::sync::Arc;
+
+enum AppSignal {
+    Tray(TrayCommand),
+    Brightness(u8),
+    Error(String, String),
+}
 
 fn parse_config_dir_arg() -> PathBuf {
     let mut args = std::env::args_os().skip(1);
@@ -55,12 +60,16 @@ fn main() {
             monitor_power::watch();
             worker::start_idle_worker(Some(config_dir.clone()));
 
-            let tray = TrayHost::install().expect("install Windows tray icon");
-            let (brightness_tx, brightness_rx) = mpsc::channel::<u8>();
+            let (signal_tx, signal_rx) = async_channel::unbounded::<AppSignal>();
+            let tray_tx = signal_tx.clone();
+            let tray = TrayHost::install(move |cmd| {
+                let _ = tray_tx.try_send(AppSignal::Tray(cmd));
+            })
+            .expect("install Windows tray icon");
+            let brightness_tx = signal_tx.clone();
             worker::set_brightness_listener(Arc::new(move |value| {
-                let _ = brightness_tx.send(value);
+                let _ = brightness_tx.try_send(AppSignal::Brightness(value));
             }));
-            let (error_tx, error_rx) = mpsc::channel::<(String, String)>();
 
             cx.spawn(async move |cx| {
                 let _keep_tray = tray;
@@ -124,63 +133,47 @@ fn main() {
                 #[cfg(debug_assertions)]
                 println!("TRAY_READY hwnd={hwnd} ids={:?}", _keep_tray.menu_ids());
 
-                loop {
-                    cx.background_executor()
-                        .timer(Duration::from_millis(40))
-                        .await;
-
-                    while let Ok(level) = brightness_rx.try_recv() {
-                        let _ = win_handle.update(cx, |_, window, cx| {
-                            view.update(cx, |editor, cx| {
-                                editor.apply_external_brightness(level, window, cx);
+                while let Ok(signal) = signal_rx.recv().await {
+                    match signal {
+                        AppSignal::Brightness(level) => {
+                            let _ = win_handle.update(cx, |_, window, cx| {
+                                view.update(cx, |editor, cx| {
+                                    editor.apply_external_brightness(level, window, cx);
+                                });
                             });
-                        });
-                        #[cfg(debug_assertions)]
-                        println!("EDITOR_LEVEL {level}");
-                    }
-
-                    while let Ok((title, msg)) = error_rx.try_recv() {
-                        let _ = win_handle.update(cx, |_, window, cx| {
-                            show_hwnd(hwnd);
-                            window.open_alert_dialog(cx, move |alert, _, _| {
-                                alert
-                                    .title(title.clone())
-                                    .description(msg.clone())
-                                    .ok_text("OK")
-                            });
-                        });
-                    }
-
-                    let mut should_quit = false;
-                    for cmd in TrayHost::poll_commands() {
-                        match cmd {
-                            TrayCommand::ShowSettings => {
-                                show_hwnd(hwnd);
-                                #[cfg(debug_assertions)]
-                                println!("SHOWN");
-                            }
-                            TrayCommand::SetBrightness(level) => {
-                                let err_tx = error_tx.clone();
-                                cx.background_executor()
-                                    .spawn(async move {
-                                        if let Err(err) = worker::set_display_brightness(level) {
-                                            let _ = err_tx.send((
-                                                "Could not set LCD brightness".into(),
-                                                err,
-                                            ));
-                                        }
-                                    })
-                                    .detach();
-                            }
-                            TrayCommand::Close => {
-                                should_quit = true;
-                                break;
-                            }
+                            #[cfg(debug_assertions)]
+                            println!("EDITOR_LEVEL {level}");
                         }
-                    }
-
-                    if should_quit {
-                        break;
+                        AppSignal::Error(title, msg) => {
+                            let _ = win_handle.update(cx, |_, window, cx| {
+                                show_hwnd(hwnd);
+                                window.open_alert_dialog(cx, move |alert, _, _| {
+                                    alert
+                                        .title(title.clone())
+                                        .description(msg.clone())
+                                        .ok_text("OK")
+                                });
+                            });
+                        }
+                        AppSignal::Tray(TrayCommand::ShowSettings) => {
+                            show_hwnd(hwnd);
+                            #[cfg(debug_assertions)]
+                            println!("SHOWN");
+                        }
+                        AppSignal::Tray(TrayCommand::SetBrightness(level)) => {
+                            let err_tx = signal_tx.clone();
+                            cx.background_executor()
+                                .spawn(async move {
+                                    if let Err(err) = worker::set_display_brightness(level) {
+                                        let _ = err_tx.try_send(AppSignal::Error(
+                                            "Could not set LCD brightness".into(),
+                                            err,
+                                        ));
+                                    }
+                                })
+                                .detach();
+                        }
+                        AppSignal::Tray(TrayCommand::Close) => break,
                     }
                 }
 

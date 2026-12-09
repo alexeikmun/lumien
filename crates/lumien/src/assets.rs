@@ -82,6 +82,10 @@ impl ThumbnailCache {
         ))))
     }
 
+    pub fn get(&self, key: &str) -> Option<ImageSource> {
+        self.entries.get(key).cloned().flatten()
+    }
+
     pub fn get_or_insert(&mut self, key: &str, data_url: &str) -> Option<ImageSource> {
         if let Some(cached) = self.entries.get(key) {
             return cached.clone();

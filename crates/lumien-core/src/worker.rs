@@ -469,11 +469,32 @@ extern "system" {
     fn CloseHandle(handle: *mut c_void) -> i32;
 }
 
+// ponytail: cache clean process-table snapshots for 3s to avoid redundant Toolhelp32 scans
+// across back-to-back brightness/apply calls; cleared immediately on USB errors or reconnect.
+const USB_PREFLIGHT_CACHE_TTL: Duration = Duration::from_secs(3);
+static LAST_USB_CHANNEL_OK: Mutex<Option<Instant>> = Mutex::new(None);
+
+fn invalidate_usb_channel_cache() {
+    if let Ok(mut guard) = LAST_USB_CHANNEL_OK.lock() {
+        *guard = None;
+    }
+}
+
 pub fn ensure_usb_channel_available() -> Result<(), String> {
+    if let Ok(guard) = LAST_USB_CHANNEL_OK.lock() {
+        if guard.is_some_and(|at| at.elapsed() < USB_PREFLIGHT_CACHE_TTL) {
+            return Ok(());
+        }
+    }
+    ensure_usb_channel_available_fresh()
+}
+
+fn ensure_usb_channel_available_fresh() -> Result<(), String> {
     const TH32CS_SNAPPROCESS: u32 = 2;
     const ERROR_NO_MORE_FILES: u32 = 18;
     let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
     if snapshot == lumien_device::INVALID_HANDLE_VALUE {
+        invalidate_usb_channel_cache();
         return Err(format!(
             "Cannot check USB prerequisites: {}",
             std::io::Error::last_os_error()
@@ -517,6 +538,9 @@ pub fn ensure_usb_channel_available() -> Result<(), String> {
     unsafe {
         CloseHandle(snapshot);
     }
+    if let Ok(mut guard) = LAST_USB_CHANNEL_OK.lock() {
+        *guard = result.is_ok().then(Instant::now);
+    }
     result
 }
 
@@ -524,12 +548,16 @@ pub fn is_device_connected() -> bool {
     !enumerate_devices().is_empty()
 }
 
-pub fn get_device_status() -> Result<String, String> {
+pub fn device_connection_status() -> (bool, String) {
     if is_device_connected() {
-        Ok("Connected (TRYX Panorama SE)".to_string())
+        (true, "Connected (TRYX Panorama SE)".to_string())
     } else {
-        Ok("Disconnected (No device found)".to_string())
+        (false, "Disconnected (No device found)".to_string())
     }
+}
+
+pub fn get_device_status() -> Result<String, String> {
+    Ok(device_connection_status().1)
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
@@ -1403,7 +1431,7 @@ fn run_sync_worker(
             if !on {
                 attempted_off = Some(state.transitions);
             }
-            match ensure_usb_channel_available().and_then(|_| open_session("monitor power")) {
+            match ensure_usb_channel_available_fresh().and_then(|_| open_session("monitor power")) {
                 Ok(d) => {
                     log_usb!(
                         "INFO",
@@ -1496,12 +1524,6 @@ fn run_sync_worker(
             continue;
         };
 
-        if let Err(e) = ensure_usb_channel_available() {
-            log_usb!("WARN", &format!("Telemetry paused: {e}"));
-            dev = None;
-            restore_on_wake = restore.recover_content;
-            continue;
-        }
         if stop.load(Ordering::SeqCst) || monitor_power::state() != state {
             continue;
         }
@@ -1532,6 +1554,7 @@ fn run_sync_worker(
                     "WARN",
                     &format!("Telemetry tick failed ({e}); reconnecting and restoring the display.")
                 );
+                invalidate_usb_channel_cache();
                 dev = None;
                 restore_on_wake = true;
                 backoff = Duration::from_secs(1);

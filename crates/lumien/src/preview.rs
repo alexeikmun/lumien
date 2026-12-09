@@ -10,7 +10,7 @@ use lumien_core::scene::{
 use lumien_telemetry::{format_metric, is_network};
 use std::collections::HashMap;
 
-#[derive(Clone, Default)]
+#[derive(Clone, Default, PartialEq)]
 pub struct TelemetrySnapshot {
     pub readings: HashMap<String, Option<f64>>,
     pub cpu_temp_status: Option<String>,

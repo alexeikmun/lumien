@@ -23,7 +23,7 @@ use gpui_kit::prelude::*;
 use gpui_kit::{
     actions, div, img, px, rgb, AnyElement, App, Context, Entity, FocusHandle, Hsla, ImageSource,
     IntoElement, KeyBinding, MouseButton, MouseMoveEvent, PathPromptOptions, Pixels, Point, Render,
-    SharedString, Subscription, TestSupportExt as _, Window,
+    SharedString, Subscription, Task, TestSupportExt as _, Window,
 };
 use lumien_core::history::{
     move_widgets, with_telemetry, History, StartupApply, StartupApplyGate,
@@ -233,7 +233,7 @@ pub struct EditorView {
     config: EditorConfig,
     layout_store: Arc<LayoutStore>,
     history: History,
-    saved_json: Option<String>,
+    saved_scene: Option<Arc<Scene>>,
     file_path: Option<PathBuf>,
     layouts: Vec<LayoutOption>,
     selected: HashSet<String>,
@@ -299,8 +299,11 @@ pub struct EditorView {
     youtube_url_input: Entity<InputState>,
     brightness_slider: Entity<SliderState>,
 
-    rename_before: Option<Scene>,
-    edit_before: Option<(Scene, String)>,
+    rename_before: Option<Arc<Scene>>,
+    edit_before: Option<(Arc<Scene>, String)>,
+    color_commit_before: Option<Arc<Scene>>,
+    color_commit_prefs: bool,
+    color_commit_task: Option<Task<()>>,
     synced_inspector_key: Option<(String, usize)>,
     syncing_controls: bool,
     _subscriptions: Vec<Subscription>,
@@ -394,7 +397,7 @@ impl EditorView {
                     this.rename_before = Some(this.history.scene.clone());
                 }
                 InputEvent::Change => {
-                    let mut next = this.history.scene.clone();
+                    let mut next = (*this.history.scene).clone();
                     next.name = state.read(cx).value().chars().take(120).collect();
                     this.history.preview(next);
                     cx.notify();
@@ -541,7 +544,7 @@ impl EditorView {
             }
             if let ColorPickerEvent::Change(Some(color)) = event {
                 let hex = hex_from_hsla(*color);
-                this.patch_selected(|w| w.color = hex.clone(), window, cx);
+                this.preview_selected_color_change(|w| w.color = hex.clone(), window, cx);
             }
         }));
 
@@ -551,7 +554,7 @@ impl EditorView {
             }
             if let ColorPickerEvent::Change(Some(color)) = event {
                 let hex = hex_from_hsla(*color);
-                this.patch_selected(|w| w.bar_color = Some(hex.clone()), window, cx);
+                this.preview_selected_color_change(|w| w.bar_color = Some(hex.clone()), window, cx);
             }
         }));
 
@@ -561,7 +564,7 @@ impl EditorView {
             }
             if let ColorPickerEvent::Change(Some(color)) = event {
                 let hex = hex_from_hsla(*color);
-                this.patch_selected(|w| w.track_color = Some(hex.clone()), window, cx);
+                this.preview_selected_color_change(|w| w.track_color = Some(hex.clone()), window, cx);
             }
         }));
 
@@ -571,7 +574,7 @@ impl EditorView {
             }
             if let ColorPickerEvent::Change(Some(color)) = event {
                 let hex = hex_from_hsla(*color);
-                this.select_solid_color(&hex, true, window, cx);
+                this.preview_solid_color_change(&hex, window, cx);
             }
         }));
 
@@ -616,7 +619,7 @@ impl EditorView {
             config,
             layout_store: Arc::new(LayoutStore::default()),
             history: History::new(initial),
-            saved_json: None,
+            saved_scene: None,
             file_path: None,
             layouts: Vec::new(),
             selected: HashSet::new(),
@@ -679,6 +682,9 @@ impl EditorView {
             brightness_slider,
             rename_before: None,
             edit_before: None,
+            color_commit_before: None,
+            color_commit_prefs: false,
+            color_commit_task: None,
             synced_inspector_key: None,
             syncing_controls: false,
             _subscriptions: subs,
@@ -687,7 +693,7 @@ impl EditorView {
         if enable_hw {
             view.start_background_loops(window, cx);
         } else {
-            view.presets = lumien_core::presets::get_builtin_presets();
+            view.set_presets(lumien_core::presets::get_builtin_presets());
             if let Ok(layouts) = layout_files::list_layouts(&view.config.config_dir, &view.layout_store) {
                 view.layouts = layouts;
                 view.sync_layout_select(window, cx);
@@ -704,10 +710,63 @@ impl EditorView {
         if self.starting {
             return false;
         }
-        let Ok(current) = serde_json::to_string(&self.history.scene) else {
-            return false;
-        };
-        self.saved_json.as_deref() != Some(current.as_str())
+        match self.saved_scene.as_ref() {
+            Some(saved) => !Arc::ptr_eq(saved, &self.history.scene) && **saved != *self.history.scene,
+            None => true,
+        }
+    }
+
+    fn set_presets(&mut self, mut presets: Vec<PresetItem>) {
+        for p in &mut presets {
+            let _ = self.thumbs.get_or_insert(&p.file_name, &p.thumbnail);
+            p.thumbnail = String::new();
+        }
+        self.presets = presets;
+    }
+
+    fn set_downloaded_videos(&mut self, mut videos: Vec<Video>) {
+        for v in &mut videos {
+            let _ = self.thumbs.get_or_insert(&v.id, &v.thumbnail);
+            v.thumbnail = String::new();
+        }
+        self.downloaded_videos = videos;
+    }
+
+    fn refresh_disk_drives(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let weak = cx.entity().downgrade();
+        cx.spawn_in(window, async move |_, cx| {
+            let drives = cx
+                .background_executor()
+                .spawn(async { worker::list_disk_drives() })
+                .await;
+            if drives.is_empty() {
+                return;
+            }
+            let _ = cx.update(|window, cx| {
+                if let Some(view) = weak.upgrade() {
+                    view.update(cx, |this, cx| {
+                        if this.disk_drives == drives {
+                            return;
+                        }
+                        this.disk_drives = drives;
+                        if let Some(w) = this.single_selected() {
+                            if w.kind == WidgetKind::DiskUsage {
+                                let current = w.drive.as_deref().unwrap_or(DISK_DEFAULT_DRIVE).to_string();
+                                let items = build_drive_choices(&this.disk_drives, &current);
+                                this.syncing_controls = true;
+                                this.drive_select.update(cx, |s, cx| {
+                                    s.set_items(items, window, cx);
+                                    s.set_selected_value(&current, window, cx);
+                                });
+                                this.syncing_controls = false;
+                                cx.notify();
+                            }
+                        }
+                    });
+                }
+            });
+        })
+        .detach();
     }
 
     pub fn status_text(&self) -> &str {
@@ -786,7 +845,7 @@ impl EditorView {
                     view.update(cx, |this, cx| {
                         let (restored, active_preset, layouts, presets, drives) = result;
                         this.layouts = layouts;
-                        this.presets = presets;
+                        this.set_presets(presets);
                         this.presets_loading = false;
                         if !drives.is_empty() {
                             this.disk_drives = drives;
@@ -883,11 +942,7 @@ impl EditorView {
                 }
                 let (connected, msg) = cx
                     .background_executor()
-                    .spawn(async {
-                        let connected = worker::is_device_connected();
-                        let msg = worker::get_device_status().unwrap_or_else(|e| e);
-                        (connected, msg)
-                    })
+                    .spawn(async { worker::device_connection_status() })
                     .await;
 
                 let mut read_brightness_now = false;
@@ -1025,8 +1080,10 @@ impl EditorView {
                                         for (k, h) in tel.histories {
                                             snap.histories.insert(k.as_key().to_string(), h);
                                         }
-                                        this.telemetry = snap;
-                                        cx.notify();
+                                        if this.telemetry != snap {
+                                            this.telemetry = snap;
+                                            cx.notify();
+                                        }
                                     });
                                 }
                             });
@@ -1108,23 +1165,14 @@ impl EditorView {
             .update(cx, |s, cx| s.set_selected_value(&w.font_family, window, cx));
 
         let current_drive = w.drive.as_deref().unwrap_or(DISK_DEFAULT_DRIVE).to_string();
-        let mut drives: Vec<String> = self.disk_drives.iter().map(|c| c.to_string()).collect();
-        if !drives.contains(&current_drive) {
-            drives.push(current_drive.clone());
-        }
-        drives.sort();
-        drives.dedup();
-        let drive_items: Vec<SelectChoice> = drives
-            .into_iter()
-            .map(|d| SelectChoice {
-                label: format!("{d}:"),
-                value: d,
-            })
-            .collect();
+        let drive_items = build_drive_choices(&self.disk_drives, &current_drive);
         self.drive_select.update(cx, |s, cx| {
             s.set_items(drive_items, window, cx);
             s.set_selected_value(&current_drive, window, cx);
         });
+        if w.kind == WidgetKind::DiskUsage && self.config.enable_hardware {
+            self.refresh_disk_drives(window, cx);
+        }
 
         self.widget_color_picker
             .update(cx, |s, cx| s.set_value(hsla_from_hex(&w.color), window, cx));
@@ -1172,12 +1220,13 @@ impl EditorView {
         let Some((before, id)) = self.edit_before.take() else {
             return;
         };
-        let next = if let Some(f) = final_mutate {
-            self.map_widget(&self.history.scene, &id, f)
+        if let Some(f) = final_mutate {
+            let next = self.map_widget(&self.history.scene, &id, f);
+            self.history.commit(next, Some(before));
         } else {
-            self.history.scene.clone()
-        };
-        self.history.commit(next, Some(before));
+            let next = Arc::clone(&self.history.scene);
+            self.history.commit(next, Some(before));
+        }
         self.cancel_startup_if_edited();
         cx.notify();
     }
@@ -1210,9 +1259,78 @@ impl EditorView {
     }
 
     fn commit_scene(&mut self, next: Scene, window: &mut Window, cx: &mut Context<Self>) {
+        self.flush_pending_color_commit();
         self.history.commit(next, None);
         self.cancel_startup_if_edited();
         self.sync_inspector_from_selection(window, cx);
+        cx.notify();
+    }
+
+    fn flush_pending_color_commit(&mut self) {
+        self.color_commit_task = None;
+        if let Some(before) = self.color_commit_before.take() {
+            let current = Arc::clone(&self.history.scene);
+            self.history.commit(current, Some(before));
+            self.cancel_startup_if_edited();
+        }
+        if self.color_commit_prefs {
+            self.color_commit_prefs = false;
+            self.persist_prefs();
+        }
+    }
+
+    fn schedule_color_commit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let weak = cx.entity().downgrade();
+        self.color_commit_task = Some(cx.spawn_in(window, async move |_, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(350))
+                .await;
+            let _ = cx.update(|_, cx| {
+                if let Some(view) = weak.upgrade() {
+                    view.update(cx, |this, cx| {
+                        this.flush_pending_color_commit();
+                        cx.notify();
+                    });
+                }
+            });
+        }));
+    }
+
+    fn preview_selected_color_change(
+        &mut self,
+        mutate: impl FnOnce(&mut Widget),
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(id) = self.single_selected().map(|w| w.id.clone()) else {
+            return;
+        };
+        if self.color_commit_before.is_none() {
+            self.color_commit_before = Some(Arc::clone(&self.history.scene));
+        }
+        let next = self.map_widget(&self.history.scene, &id, mutate);
+        self.history.preview(next);
+        self.schedule_color_commit(window, cx);
+        cx.notify();
+    }
+
+    fn preview_solid_color_change(
+        &mut self,
+        hex: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.color_commit_before.is_none() {
+            self.color_commit_before = Some(Arc::clone(&self.history.scene));
+        }
+        let normalized = self.sync_solid_color_controls(hex, true, window, cx);
+        let mut next = (*self.history.scene).clone();
+        next.bg_type = "solid".into();
+        next.bg_color = normalized;
+        next.bg_file = None;
+        self.history.preview(next);
+        self.color_commit_prefs = true;
+        self.schedule_color_commit(window, cx);
         cx.notify();
     }
 
@@ -1273,7 +1391,8 @@ impl EditorView {
     }
 
     pub fn toggle_scene_flag(&mut self, id: &str, cx: &mut Context<Self>) {
-        let mut next = self.history.scene.clone();
+        self.flush_pending_color_commit();
+        let mut next = (*self.history.scene).clone();
         match id {
             "toggle-grid" => next.grid = !next.grid,
             "toggle-snap" => next.snap = !next.snap,
@@ -1375,7 +1494,13 @@ impl EditorView {
     }
 
     pub fn handle_viewport_mouse_move(&mut self, e: &MouseMoveEvent, cx: &mut Context<Self>) {
-        if !e.dragging() && self.pan_drag.is_none() && self.gesture.is_none() {
+        if !e.dragging() {
+            if self.pan_drag.is_some() || self.gesture.is_some() {
+                self.end_viewport_pointer(cx);
+            }
+            return;
+        }
+        if self.pan_drag.is_none() && self.gesture.is_none() {
             return;
         }
         if let Some((start_pos, start_pan)) = self.pan_drag {
@@ -1498,7 +1623,7 @@ impl EditorView {
 
     fn insert_widget(&mut self, w: Widget, window: &mut Window, cx: &mut Context<Self>) {
         let id = w.id.clone();
-        let mut next = self.history.scene.clone();
+        let mut next = (*self.history.scene).clone();
         next.widgets.push(w);
         self.selected.clear();
         self.selected.insert(id);
@@ -1506,6 +1631,7 @@ impl EditorView {
     }
 
     fn undo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.flush_pending_color_commit();
         if self.history.undo() {
             let valid: HashSet<String> = self
                 .history
@@ -1524,6 +1650,7 @@ impl EditorView {
     }
 
     fn redo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.flush_pending_color_commit();
         if self.history.redo() {
             let valid: HashSet<String> = self
                 .history
@@ -1569,7 +1696,7 @@ impl EditorView {
             new_ids.insert(id);
             copies.push(w);
         }
-        let mut next = self.history.scene.clone();
+        let mut next = (*self.history.scene).clone();
         next.widgets.extend(copies);
         let moved = move_widgets(&next, &new_ids, 20, 20);
         self.selected = new_ids;
@@ -1578,7 +1705,7 @@ impl EditorView {
 
     fn remove_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let before_len = self.history.scene.widgets.len();
-        let mut next = self.history.scene.clone();
+        let mut next = (*self.history.scene).clone();
         next.widgets
             .retain(|w| !self.selected.contains(&w.id) || w.locked);
         if next.widgets.len() == before_len {
@@ -1606,7 +1733,7 @@ impl EditorView {
         let Some(id) = self.single_selected().map(|w| w.id.clone()) else {
             return;
         };
-        let mut next = self.history.scene.clone();
+        let mut next = (*self.history.scene).clone();
         if let Some(i) = next.widgets.iter().position(|w| w.id == id) {
             let max_idx = next.widgets.len().saturating_sub(1) as isize;
             let j = (i as isize + delta).clamp(0, max_idx) as usize;
@@ -1639,7 +1766,7 @@ impl EditorView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let mut next = self.history.scene.clone();
+        let mut next = (*self.history.scene).clone();
         for w in &mut next.widgets {
             if self.selected.contains(&w.id) {
                 if lock {
@@ -1660,11 +1787,15 @@ impl EditorView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.color_commit_task = None;
+        self.color_commit_before = None;
+        self.color_commit_prefs = false;
         self.startup_gate.cancel();
-        self.history.replace(next.clone());
+        let next = Arc::new(next);
+        self.history.replace(Arc::clone(&next));
         self.selected.clear();
         self.file_path = path.clone();
-        self.saved_json = serde_json::to_string(&next).ok();
+        self.saved_scene = Some(next);
         self.pan = Point::default();
         self.zoom = 1.0;
         self.status = if path.is_some() {
@@ -1706,46 +1837,62 @@ impl EditorView {
             return;
         }
         self.file_busy = true;
+        self.status = "Opening layout…".into();
         cx.notify();
-        let load = layout_files::load_layout(&self.layout_store, PathBuf::from(&path).as_path());
-        self.file_busy = false;
-        match load {
-            Ok(opened) => match parse_scene(&opened.content) {
-                Ok(mut parsed) => {
+
+        let store = Arc::clone(&self.layout_store);
+        let config_dir = self.config.config_dir.clone();
+        let weak = cx.entity().downgrade();
+        cx.spawn_in(window, async move |_, cx| {
+            let outcome = cx
+                .background_executor()
+                .spawn(async move {
+                    let opened = layout_files::load_layout(&store, PathBuf::from(&path).as_path())?;
+                    let mut parsed = parse_scene(&opened.content)?;
                     if parsed.bg_type == "preset" && parsed.bg_file.is_none() {
-                        if let Some(active) = worker::get_active_preset(&self.config.config_dir) {
+                        if let Some(active) = worker::get_active_preset(&config_dir) {
                             parsed = with_background_file(parsed, &active);
                         }
                     }
-                    if self.is_dirty() {
-                        self.open_unsaved_dialog(
-                            PendingDocAction::Open {
-                                scene: Box::new(parsed),
-                                path: opened.path,
-                            },
-                            window,
-                            cx,
-                        );
-                    } else {
-                        self.replace_document(
-                            parsed,
-                            Some(PathBuf::from(opened.path)),
-                            true,
-                            window,
-                            cx,
-                        );
-                    }
+                    Ok::<_, String>((parsed, opened.path))
+                })
+                .await;
+
+            let _ = cx.update(|window, cx| {
+                if let Some(view) = weak.upgrade() {
+                    view.update(cx, |this, cx| {
+                        this.file_busy = false;
+                        match outcome {
+                            Ok((parsed, opened_path)) => {
+                                if this.is_dirty() {
+                                    this.open_unsaved_dialog(
+                                        PendingDocAction::Open {
+                                            scene: Box::new(parsed),
+                                            path: opened_path,
+                                        },
+                                        window,
+                                        cx,
+                                    );
+                                } else {
+                                    this.replace_document(
+                                        parsed,
+                                        Some(PathBuf::from(opened_path)),
+                                        true,
+                                        window,
+                                        cx,
+                                    );
+                                }
+                            }
+                            Err(e) => {
+                                this.status = e;
+                                cx.notify();
+                            }
+                        }
+                    });
                 }
-                Err(e) => {
-                    self.status = e;
-                    cx.notify();
-                }
-            },
-            Err(e) => {
-                self.status = e;
-                cx.notify();
-            }
-        }
+            });
+        })
+        .detach();
     }
 
     fn open_unsaved_dialog(
@@ -1826,7 +1973,8 @@ impl EditorView {
         if self.file_busy {
             return;
         }
-        let snapshot_str = match serde_json::to_string(&self.history.scene) {
+        self.flush_pending_color_commit();
+        let snapshot_str = match serde_json::to_string(&*self.history.scene) {
             Ok(s) => s,
             Err(e) => {
                 self.status = e.to_string();
@@ -1973,49 +2121,77 @@ impl EditorView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        match layout_files::save_layout_to_path(
-            &self.config.config_dir,
-            &self.layout_store,
-            &content,
-            target.clone(),
-            overwrite,
-        ) {
-            Ok(saved_path) => {
-                self.file_path = Some(PathBuf::from(&saved_path));
-                self.saved_json = serde_json::to_string(&snapshot).ok();
-                if let Ok(list) =
-                    layout_files::list_layouts(&self.config.config_dir, &self.layout_store)
-                {
-                    self.layouts = list;
-                }
-                self.sync_layout_select(window, cx);
-                self.status = format!("Saved to {saved_path}");
-                if let Err(e) = layout_files::remember_layout(
-                    &self.config.config_dir,
-                    &self.layout_store,
-                    PathBuf::from(&saved_path).as_path(),
-                ) {
-                    self.status =
-                        format!("Layout saved, but could not remember it for startup: {e}");
-                }
-                if let Some(pending) = after {
-                    self.apply_pending_doc_action(pending, window, cx);
-                }
-            }
-            Err(e) => {
-                self.status = e;
-            }
-        }
+        self.file_busy = true;
+        self.status = "Saving layout…".into();
         cx.notify();
+
+        let config_dir = self.config.config_dir.clone();
+        let store = Arc::clone(&self.layout_store);
+        let weak = cx.entity().downgrade();
+        cx.spawn_in(window, async move |_, cx| {
+            let outcome = cx
+                .background_executor()
+                .spawn(async move {
+                    let saved_path = layout_files::save_layout_to_path(
+                        &config_dir,
+                        &store,
+                        &content,
+                        target,
+                        overwrite,
+                    )?;
+                    let layouts = layout_files::list_layouts(&config_dir, &store).ok();
+                    let remember_err = layout_files::remember_layout(
+                        &config_dir,
+                        &store,
+                        PathBuf::from(&saved_path).as_path(),
+                    )
+                    .err();
+                    Ok::<_, String>((saved_path, layouts, remember_err))
+                })
+                .await;
+
+            let _ = cx.update(|window, cx| {
+                if let Some(view) = weak.upgrade() {
+                    view.update(cx, |this, cx| {
+                        this.file_busy = false;
+                        match outcome {
+                            Ok((saved_path, layouts, remember_err)) => {
+                                this.file_path = Some(PathBuf::from(&saved_path));
+                                this.saved_scene = Some(Arc::new(snapshot));
+                                if let Some(list) = layouts {
+                                    this.layouts = list;
+                                }
+                                this.sync_layout_select(window, cx);
+                                this.status = match remember_err {
+                                    Some(e) => format!(
+                                        "Layout saved, but could not remember it for startup: {e}"
+                                    ),
+                                    None => format!("Saved to {saved_path}"),
+                                };
+                                if let Some(pending) = after {
+                                    this.apply_pending_doc_action(pending, window, cx);
+                                }
+                            }
+                            Err(e) => {
+                                this.status = e;
+                            }
+                        }
+                        cx.notify();
+                    });
+                }
+            });
+        })
+        .detach();
     }
 
     fn apply_to_display(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.dispatch_apply_scene(self.history.scene.clone(), true, true, window, cx);
+        self.flush_pending_color_commit();
+        self.dispatch_apply_scene(Arc::clone(&self.history.scene), true, true, window, cx);
     }
 
     fn dispatch_apply_scene(
         &mut self,
-        scene: Scene,
+        scene: Arc<Scene>,
         explicit: bool,
         apply_widgets: bool,
         window: &mut Window,
@@ -2231,10 +2407,11 @@ impl EditorView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.flush_pending_color_commit();
         let normalized = self.sync_solid_color_controls(hex, from_picker, window, cx);
         self.persist_prefs();
 
-        let mut next = self.history.scene.clone();
+        let mut next = (*self.history.scene).clone();
         next.bg_type = "solid".into();
         next.bg_color = normalized;
         next.bg_file = None;
@@ -2305,7 +2482,7 @@ impl EditorView {
                             Ok(msg) => {
                                 this.status = msg;
                                 this.active_preset_file = Some(preset.file_name.clone());
-                                let mut next = this.history.scene.clone();
+                                let mut next = (*this.history.scene).clone();
                                 next.bg_type = "preset".into();
                                 next.bg_file = Some(preset.file_name);
                                 this.history.commit(next, None);
@@ -2341,7 +2518,7 @@ impl EditorView {
                         match res {
                             Ok(items) => {
                                 let count = items.len();
-                                this.presets = items;
+                                this.set_presets(items);
                                 this.status = format!("Imported presets ({count} available).");
                             }
                             Err(e) => this.status = e,
@@ -2373,7 +2550,7 @@ impl EditorView {
                     view.update(cx, |this, cx| {
                         this.gallery_loading = false;
                         match res {
-                            Ok(videos) => this.downloaded_videos = videos,
+                            Ok(videos) => this.set_downloaded_videos(videos),
                             Err(e) => this.gallery_error = Some(e),
                         }
                         cx.notify();
@@ -2428,7 +2605,7 @@ impl EditorView {
                         this.busy = false;
                         match res {
                             Ok(videos) => {
-                                this.downloaded_videos = videos;
+                                this.set_downloaded_videos(videos);
                                 this.status = "Imported MP4 background.".into();
                             }
                             Err(e) => this.status = e,
@@ -2469,7 +2646,7 @@ impl EditorView {
                         this.youtube_busy = false;
                         match res {
                             Ok((filename, videos)) => {
-                                this.downloaded_videos = videos;
+                                this.set_downloaded_videos(videos);
                                 this.playing_video = Some(filename.clone());
                                 this.active_preset_file = Some(filename.clone());
                                 this.history.set_video_background(filename);
@@ -2569,7 +2746,7 @@ impl EditorView {
                         this.busy = false;
                         match res {
                             Ok(videos) => {
-                                this.downloaded_videos = videos;
+                                this.set_downloaded_videos(videos);
                                 this.status = "Video removed.".into();
                             }
                             Err(e) => this.status = e,
@@ -2582,27 +2759,26 @@ impl EditorView {
         .detach();
     }
 
-    fn resolve_canvas_bg(&mut self) -> Option<ImageSource> {
+    fn resolve_canvas_bg(&self) -> Option<ImageSource> {
         let scene = &self.history.scene;
         if scene.bg_type == "solid" {
             return None;
         }
         if let Some(ref bg_file) = scene.bg_file {
             if let Some(p) = self.presets.iter().find(|p| &p.file_name == bg_file) {
-                return self.thumbs.get_or_insert(&p.file_name, &p.thumbnail);
+                return self.thumbs.get(&p.file_name);
             }
             if let Some(v) = self
                 .downloaded_videos
                 .iter()
                 .find(|v| v.id.ends_with(&format!("/{bg_file}")))
             {
-                return self.thumbs.get_or_insert(&v.id, &v.thumbnail);
+                return self.thumbs.get(&v.id);
             }
             return ThumbnailCache::builtin(bg_file);
         }
         let active = self.presets.iter().find(|p| p.is_active)?;
-        self.thumbs
-            .get_or_insert(&active.file_name, &active.thumbnail)
+        self.thumbs.get(&active.file_name)
     }
 
     fn render_topbar(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -3275,12 +3451,10 @@ impl EditorView {
                             ),
                     );
                 } else {
-                    for preset in self.presets.clone() {
+                    for preset in &self.presets {
                         let is_active = self.history.scene.bg_type != "solid"
                             && self.active_preset_file.as_deref() == Some(&preset.file_name);
-                        let thumb = self
-                            .thumbs
-                            .get_or_insert(&preset.file_name, &preset.thumbnail);
+                        let thumb = self.thumbs.get(&preset.file_name);
                         let p_click = preset.clone();
                         list = list.child(
                             div()
@@ -3333,7 +3507,7 @@ impl EditorView {
                                                 .text_xs()
                                                 .text_color(theme.foreground)
                                                 .overflow_hidden()
-                                                .child(preset.name),
+                                                .child(preset.name.clone()),
                                         )
                                         .child(
                                             div()
@@ -3511,12 +3685,12 @@ impl EditorView {
                             .child("Import an MP4 or play a YouTube video to add it here."),
                     );
                 } else {
-                    for video in self.downloaded_videos.clone() {
+                    for video in &self.downloaded_videos {
                         let is_playing = self
                             .playing_video
                             .as_deref()
                             .is_some_and(|f| video.id.ends_with(&format!("/{f}")));
-                        let thumb = self.thumbs.get_or_insert(&video.id, &video.thumbnail);
+                        let thumb = self.thumbs.get(&video.id);
                         let vid_play = video.id.clone();
                         let vid_del = video.clone();
                         let meta = match video.duration {
@@ -3583,7 +3757,7 @@ impl EditorView {
                                                         .text_xs()
                                                         .font_weight(gpui_kit::FontWeight::MEDIUM)
                                                         .text_color(theme.foreground)
-                                                        .child(video.title),
+                                                        .child(video.title.clone()),
                                                 )
                                                 .child(
                                                     div()
@@ -4471,13 +4645,6 @@ impl EditorView {
 impl Render for EditorView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
-        let readings: HashMap<String, Option<f64>> = self
-            .telemetry
-            .readings
-            .iter()
-            .map(|(k, v)| (k.clone(), *v))
-            .collect();
-        let preview_scene = with_telemetry(&self.history.scene, &readings);
         let bg_image = self.resolve_canvas_bg();
         let scale = self.fit * self.zoom;
         let show_overlay = self.starting || self.youtube_busy;
@@ -4491,7 +4658,7 @@ impl Render for EditorView {
         let left_sidebar = self.render_left_sidebar(cx);
         let stage = render_stage(
             StageProps {
-                preview_scene: &preview_scene,
+                preview_scene: &self.history.scene,
                 selected: &self.selected,
                 telemetry: &self.telemetry,
                 bg_image,
@@ -4612,6 +4779,22 @@ impl Render for EditorView {
                 )
             })
     }
+}
+
+fn build_drive_choices(disk_drives: &[char], current_drive: &str) -> Vec<SelectChoice> {
+    let mut drives: Vec<String> = disk_drives.iter().map(|c| c.to_string()).collect();
+    if !drives.iter().any(|d| d == current_drive) {
+        drives.push(current_drive.to_string());
+    }
+    drives.sort();
+    drives.dedup();
+    drives
+        .into_iter()
+        .map(|d| SelectChoice {
+            label: format!("{d}:"),
+            value: d,
+        })
+        .collect()
 }
 
 fn resolve_save_as_path(mut chosen: PathBuf) -> (PathBuf, bool) {

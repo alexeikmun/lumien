@@ -724,9 +724,8 @@ pub fn parse_scene(text: &str) -> Result<Scene, String> {
             return Err("Invalid settings".into());
         }
         for k in ["x", "y", "width", "height", "fontSize"] {
-            let num = w[k].as_f64().unwrap();
-            if num.fract() != 0.0 {
-                // Keep exact rounding check below via Scene deserialization; coerce integral floats cleanly
+            if !w[k].is_i64() && !w[k].is_u64() {
+                let num = w[k].as_f64().unwrap();
                 w.insert(k.into(), Value::from(num.round() as i64));
             }
         }
@@ -752,6 +751,14 @@ mod tests {
         let s = sample_scene();
         let json = serde_json::to_string(&s).unwrap();
         assert_eq!(parse_scene(&json).unwrap(), s);
+
+        // Whole-number floats (e.g. from JS/Python JSON serializers) must coerce cleanly to ints.
+        let mut raw: serde_json::Value = serde_json::from_str(&json).unwrap();
+        raw["widgets"][0]["width"] = serde_json::json!(420.0);
+        raw["widgets"][0]["fontSize"] = serde_json::json!(48.0);
+        let parsed = parse_scene(&raw.to_string()).unwrap();
+        assert_eq!(parsed.widgets[0].width, 420);
+        assert_eq!(parsed.widgets[0].font_size, 48);
 
         let mut moved = create_widget(WidgetKind::Text, 0, 0);
         moved.x = 9999;

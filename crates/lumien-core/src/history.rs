@@ -2,38 +2,40 @@
 
 use crate::scene::{sensor_key_for_binding, Scene, WidgetKind};
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 const HISTORY_CAP: usize = 80;
 
 #[derive(Clone, Debug)]
 pub struct History {
-    pub scene: Scene,
-    pub past: Vec<Scene>,
-    pub future: Vec<Scene>,
+    pub scene: Arc<Scene>,
+    pub past: Vec<Arc<Scene>>,
+    pub future: Vec<Arc<Scene>>,
 }
 
 impl History {
     pub fn new(scene: Scene) -> Self {
         Self {
-            scene,
+            scene: Arc::new(scene),
             past: Vec::new(),
             future: Vec::new(),
         }
     }
 
-    pub fn replace(&mut self, scene: Scene) {
-        self.scene = scene;
+    pub fn replace(&mut self, scene: impl Into<Arc<Scene>>) {
+        self.scene = scene.into();
         self.past.clear();
         self.future.clear();
     }
 
-    pub fn preview(&mut self, scene: Scene) {
-        self.scene = scene;
+    pub fn preview(&mut self, scene: impl Into<Arc<Scene>>) {
+        self.scene = scene.into();
     }
 
-    pub fn commit(&mut self, scene: Scene, before: Option<Scene>) {
-        let prev = before.unwrap_or_else(|| self.scene.clone());
-        if prev == scene {
+    pub fn commit(&mut self, scene: impl Into<Arc<Scene>>, before: Option<Arc<Scene>>) {
+        let scene = scene.into();
+        let prev = before.unwrap_or_else(|| Arc::clone(&self.scene));
+        if Arc::ptr_eq(&prev, &scene) || *prev == *scene {
             self.scene = scene;
             return;
         }
@@ -47,7 +49,7 @@ impl History {
     }
 
     pub fn set_video_background(&mut self, filename: String) {
-        let mut next = self.scene.clone();
+        let mut next = (*self.scene).clone();
         next.bg_type = "preset".to_string();
         next.bg_file = Some(filename);
         self.commit(next, None);
@@ -122,7 +124,7 @@ pub fn move_widgets(scene: &Scene, ids: &HashSet<String>, dx: i64, dy: i64) -> S
 /// Deferred startup work armed until USB becomes ready.
 #[derive(Debug, Clone, PartialEq)]
 pub struct StartupApply {
-    pub scene: Scene,
+    pub scene: Arc<Scene>,
     pub apply_widgets: bool,
 }
 
@@ -133,16 +135,16 @@ pub struct StartupApplyGate {
 }
 
 impl StartupApplyGate {
-    pub fn arm(&mut self, scene: Scene) {
+    pub fn arm(&mut self, scene: impl Into<Arc<Scene>>) {
         self.pending = Some(StartupApply {
-            scene,
+            scene: scene.into(),
             apply_widgets: true,
         });
     }
 
-    pub fn arm_background_only(&mut self, scene: Scene) {
+    pub fn arm_background_only(&mut self, scene: impl Into<Arc<Scene>>) {
         self.pending = Some(StartupApply {
-            scene,
+            scene: scene.into(),
             apply_widgets: false,
         });
     }
@@ -159,7 +161,7 @@ impl StartupApplyGate {
         if self
             .pending
             .as_ref()
-            .is_some_and(|restored| &restored.scene != current)
+            .is_some_and(|restored| *restored.scene != *current)
         {
             self.pending = None;
         }
@@ -198,7 +200,7 @@ mod tests {
         h.commit(moved, None);
         assert_eq!(h.past.len(), 1);
         assert!(h.undo());
-        assert_eq!(h.scene, scene);
+        assert_eq!(*h.scene, scene);
     }
 
     #[test]
@@ -233,12 +235,12 @@ mod tests {
         partial.name = "Ren".into();
         h.preview(partial);
         h.preview(renamed.clone());
-        h.commit(renamed.clone(), Some(original.clone()));
+        h.commit(renamed.clone(), Some(Arc::new(original.clone())));
         assert_eq!(h.past.len(), 1);
         assert!(h.undo());
-        assert_eq!(h.scene, original);
+        assert_eq!(*h.scene, original);
         assert!(h.redo());
-        assert_eq!(h.scene, renamed);
+        assert_eq!(*h.scene, renamed);
         assert!(h.undo());
         let mut different = original;
         different.name = "Different".into();
@@ -251,15 +253,15 @@ mod tests {
 
     #[test]
     fn startup_apply_waits_for_usb_and_cancels_on_edit() {
-        let scene = sample_scene();
+        let scene = Arc::new(sample_scene());
         let mut gate = StartupApplyGate::default();
-        gate.arm(scene.clone());
+        gate.arm(Arc::clone(&scene));
         assert!(gate.take(&scene, false).is_none());
         assert!(gate.is_armed());
         assert_eq!(
             gate.take(&scene, true),
             Some(StartupApply {
-                scene: scene.clone(),
+                scene: Arc::clone(&scene),
                 apply_widgets: true,
             })
         );
@@ -267,17 +269,17 @@ mod tests {
         assert!(gate.take(&scene, false).is_none());
         assert!(gate.take(&scene, true).is_none());
 
-        gate.arm_background_only(scene.clone());
+        gate.arm_background_only(Arc::clone(&scene));
         assert_eq!(
             gate.take(&scene, true),
             Some(StartupApply {
-                scene: scene.clone(),
+                scene: Arc::clone(&scene),
                 apply_widgets: false,
             })
         );
 
-        gate.arm(scene.clone());
-        let mut edited = scene.clone();
+        gate.arm(Arc::clone(&scene));
+        let mut edited = (*scene).clone();
         edited.name = "Edited".into();
         assert!(gate.take(&edited, false).is_none());
         assert!(!gate.is_armed());

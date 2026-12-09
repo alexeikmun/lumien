@@ -52,6 +52,7 @@ VIAddVersionKey "ProductVersion" "${VERSION}"
 Section "Lumien" SecLumien
     DetailPrint "Closing running Lumien instances..."
     nsExec::Exec 'taskkill /F /IM lumien.exe'
+    nsExec::Exec 'taskkill /F /IM lumien-app.exe'
 
     SetOutPath "$INSTDIR"
     Delete "$INSTDIR\lumien-app.exe"

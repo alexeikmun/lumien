@@ -4,6 +4,7 @@ version = "0.5.0"
 edition = "2021"
 
 [dependencies]
+async-channel = "2"
 gpui-kit = { version = "=0.13.0", default-features = false, features = ["gpui-pre", "component", "assets"] }
 lumien-core = { path = "../lumien-core" }
 lumien-telemetry = { path = "../lumien-telemetry" }

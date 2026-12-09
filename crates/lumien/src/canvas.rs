@@ -16,11 +16,12 @@ use lumien_core::scene::{
     parse_hex_color, BEND_RANGE, CANVAS_HEIGHT, CANVAS_WIDTH, DIVISION_X, Scene,
 };
 use std::collections::HashSet;
+use std::sync::Arc;
 
 #[derive(Clone, Debug)]
 pub enum CanvasGesture {
     Move {
-        before: Scene,
+        before: Arc<Scene>,
         anchor_id: String,
         origin_pos: Point<Pixels>,
         origin_x: i64,
@@ -28,7 +29,7 @@ pub enum CanvasGesture {
         move_ids: HashSet<String>,
     },
     Resize {
-        before: Scene,
+        before: Arc<Scene>,
         id: String,
         origin_pos: Point<Pixels>,
         origin_w: i64,
@@ -418,6 +419,10 @@ pub fn render_stage(
             cx.listener(|this, _, _, cx| this.end_viewport_pointer(cx)),
         )
         .on_mouse_up(
+            MouseButton::Middle,
+            cx.listener(|this, _, _, cx| this.end_viewport_pointer(cx)),
+        )
+        .on_mouse_up_out(
             MouseButton::Middle,
             cx.listener(|this, _, _, cx| this.end_viewport_pointer(cx)),
         )

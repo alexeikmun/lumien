@@ -4496,6 +4496,7 @@ dependencies = [
 name = "lumien"
 version = "0.5.0"
 dependencies = [
+ "async-channel",
  "embed-resource",
  "gpui-kit",
  "lumien-core",

@@ -1,6 +1,7 @@
 //! Native Windows notification-area tray icon, show/hide HWND lifecycle, and menu commands.
 
 use lumien_core::worker::BRIGHTNESS_PRESETS;
+use std::sync::Arc;
 use tray_icon::menu::{ContextMenu, Menu, MenuEvent, MenuItem, Submenu};
 use tray_icon::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -44,7 +45,40 @@ impl TrayHost {
         &self.menu_ids
     }
 
-    pub fn install() -> Result<Self, String> {
+    pub fn install(
+        on_command: impl Fn(TrayCommand) + Send + Sync + 'static,
+    ) -> Result<Self, String> {
+        let on_command = Arc::new(on_command);
+        let on_tray = Arc::clone(&on_command);
+        TrayIconEvent::set_event_handler(Some(move |event| {
+            if matches!(
+                event,
+                TrayIconEvent::Click {
+                    button: MouseButton::Left,
+                    button_state: MouseButtonState::Up,
+                    ..
+                } | TrayIconEvent::DoubleClick {
+                    button: MouseButton::Left,
+                    ..
+                }
+            ) {
+                on_tray(TrayCommand::ShowSettings);
+            }
+        }));
+        MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
+            let cmd = match event.id.as_ref() {
+                "settings" => Some(TrayCommand::ShowSettings),
+                "close" => Some(TrayCommand::Close),
+                id => BRIGHTNESS_PRESETS
+                    .iter()
+                    .find(|(preset, _)| *preset == id)
+                    .map(|(_, value)| TrayCommand::SetBrightness(*value)),
+            };
+            if let Some(cmd) = cmd {
+                on_command(cmd);
+            }
+        }));
+
         let menu = Menu::new();
         let settings = MenuItem::with_id("settings", "Settings", true, None);
         let brightness = Submenu::new("LCD brightness", true);
@@ -73,38 +107,5 @@ impl TrayHost {
             _tray: tray,
             menu_ids,
         })
-    }
-
-    pub fn poll_commands() -> Vec<TrayCommand> {
-        let mut commands = Vec::new();
-        while let Ok(event) = TrayIconEvent::receiver().try_recv() {
-            if matches!(
-                event,
-                TrayIconEvent::Click {
-                    button: MouseButton::Left,
-                    button_state: MouseButtonState::Up,
-                    ..
-                } | TrayIconEvent::DoubleClick {
-                    button: MouseButton::Left,
-                    ..
-                }
-            ) {
-                commands.push(TrayCommand::ShowSettings);
-            }
-        }
-        while let Ok(event) = MenuEvent::receiver().try_recv() {
-            match event.id.as_ref() {
-                "settings" => commands.push(TrayCommand::ShowSettings),
-                "close" => commands.push(TrayCommand::Close),
-                id => {
-                    if let Some((_, value)) =
-                        BRIGHTNESS_PRESETS.iter().find(|(preset, _)| *preset == id)
-                    {
-                        commands.push(TrayCommand::SetBrightness(*value));
-                    }
-                }
-            }
-        }
-        commands
     }
 }
