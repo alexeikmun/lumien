@@ -13,8 +13,9 @@ use crate::cpu_temperature;
 use lumien_device::{enumerate_devices, DisplaySession};
 use lumien_protocol::{
     encode_batch_label_update_frame, encode_clear_run_config_frame, encode_run_config_frame,
-    parse_ack_payload, parse_device_response_payload, DeviceResponse, GroupLabelUpdate, Label,
-    LabelBackground, LabelGroup, LabelTextUpdate, TextAlign, CANVAS_HEIGHT, CANVAS_WIDTH,
+    parse_ack_payload, parse_device_response_with_source, AckSource, DeviceResponse,
+    GroupLabelUpdate, Label, LabelBackground, LabelGroup, LabelTextUpdate, TextAlign,
+    CANVAS_HEIGHT, CANVAS_WIDTH,
 };
 use lumien_telemetry::{drive_letter, format_metric, is_network, mounted_drives, DiskSampler, NetworkRates, NetworkSampler};
 use serde::{Deserialize, Serialize};
@@ -726,37 +727,56 @@ pub const BRIGHTNESS_PRESETS: [(&str, u8); 4] = [
     ("brightness-100", 100),
 ];
 
+fn access_brightness_io<C>(
+    ctx: &mut C,
+    requested: Option<u8>,
+    mut check_channel: impl FnMut() -> Result<(), String>,
+    mut read_power: impl FnMut(&mut C) -> Result<lumien_protocol::DisplayPower, String>,
+    mut write_power: impl FnMut(&mut C, lumien_protocol::DisplayPower) -> Result<(), String>,
+    failed_io: &mut bool,
+) -> Result<u8, String> {
+    // R2-08: Fresh preflight before reading current power; release paused session on blocker/error.
+    check_channel().inspect_err(|_| *failed_io = true)?;
+    let mut power = read_power(ctx).inspect_err(|_| *failed_io = true)?;
+    if let Some(value) = requested.filter(|value| *value != power.brightness) {
+        // R2-08: Re-check freshly before mutating brightness.
+        check_channel().inspect_err(|_| *failed_io = true)?;
+        power.brightness = value;
+        write_power(ctx, power).inspect_err(|_| *failed_io = true)?;
+    }
+    Ok(power.brightness)
+}
+
 pub fn access_brightness(requested: Option<u8>) -> Result<u8, String> {
     if requested.is_some_and(|value| value > 100) {
         return Err("Brightness must be between 0 and 100%.".into());
     }
-    ensure_usb_channel_available()?;
+    ensure_usb_channel_available_fresh()?;
     let mut worker = SYNC_WORKER
         .lock()
         .map_err(|_| "USB worker lock poisoned")?;
     let (mut dev, restore) = pause_worker(&mut worker)?;
     let reuse = dev.is_some();
     let mut failed_io = false;
-    let result = (|| {
-        ensure_usb_channel_available()?;
-        let session = match &mut dev {
-            Some(session) => session,
-            None => dev.insert(open_session("brightness")?),
-        };
-        let mut power = session
-            .usb
-            .display_power()
-            .inspect_err(|_| failed_io = true)?;
-        if let Some(value) = requested.filter(|value| *value != power.brightness) {
-            ensure_usb_channel_available()?;
-            power.brightness = value;
-            session
+    let result = access_brightness_io(
+        &mut dev,
+        requested,
+        ensure_usb_channel_available_fresh,
+        |dev| {
+            let session = match dev {
+                Some(session) => session,
+                None => dev.insert(open_session("brightness")?),
+            };
+            session.usb.display_power()
+        },
+        |dev, power| {
+            dev.as_mut()
+                .expect("session opened during read")
                 .usb
                 .set_display_power(power)
-                .inspect_err(|_| failed_io = true)?;
-        }
-        Ok(power.brightness)
-    })();
+        },
+        &mut failed_io,
+    );
     if failed_io || !reuse {
         dev = None;
     }
@@ -793,6 +813,7 @@ pub fn clear_display() -> Result<String, String> {
                 config_dir: previous.config_dir.clone(),
                 bindings: Vec::new(),
                 recover_content: true,
+                rejected: Arc::new(AtomicBool::new(false)),
             });
             *worker = Some(SyncWorker::start(dev, restore));
             Ok("Display overlay cleared successfully.".into())
@@ -928,7 +949,7 @@ fn change_background(
                 &format!("Could not remember active background: {e}")
             );
         }
-        if !previous.frame.is_empty() {
+        if !previous.frame.is_empty() && !previous.is_rejected() {
             send_layout(&mut dev, &previous.frame).map_err(|error| {
                 if matches!(error, Transfer::Failed(_)) {
                     dev = None;
@@ -942,6 +963,7 @@ fn change_background(
     let restore = if activated && !previous.recover_content {
         Arc::new(Restore {
             recover_content: true,
+            rejected: Arc::new(AtomicBool::new(false)),
             ..(*previous).clone()
         })
     } else {
@@ -993,20 +1015,20 @@ fn activate_media_typed(dev: &mut DisplaySession, file_name: &str) -> Result<(),
             hex_preview(&payload[..std::cmp::min(16, payload.len())])
         )
     );
-    match parse_device_response_payload(&payload) {
-        Ok(DeviceResponse::Ack(ack)) if ack.ok => Ok(()),
-        Ok(DeviceResponse::Error { code, why }) => {
+    match parse_device_response_with_source(&payload) {
+        Ok((DeviceResponse::Ack(ack), Some(AckSource::Generic))) if ack.ok => Ok(()),
+        Ok((DeviceResponse::Error { code, why }, _)) => {
             log_usb!("WARN", &format!("Device rejected work config command: {code} {why}"));
             Err(BackgroundError::Rejected(
                 format!("Device rejected work config command ({code} {why})").trim().to_string(),
             ))
         }
-        Ok(DeviceResponse::Ack(_)) => {
+        Ok((DeviceResponse::Ack(ack), _)) if !ack.ok => {
             log_usb!("WARN", "Device rejected work config command.");
             Err(BackgroundError::Rejected("Device rejected work config command.".to_string()))
         }
-        Ok(other) => Err(BackgroundError::Uncertain(format!(
-            "Unexpected work config reply: {other:?}"
+        Ok((other, src)) => Err(BackgroundError::Uncertain(format!(
+            "Unexpected work config reply: {other:?} ({src:?})"
         ))),
         Err(e) => Err(BackgroundError::Uncertain(format!("Invalid ACK: {:?}", e))),
     }
@@ -1305,6 +1327,7 @@ pub fn apply_scene(config_dir: Option<PathBuf>, scene_json: &str) -> Result<Stri
         config_dir,
         bindings,
         recover_content: true,
+        rejected: Arc::new(AtomicBool::new(false)),
     });
     let message = match send_layout(&mut dev, &restore.frame) {
         Ok(()) => format!(
@@ -1350,9 +1373,10 @@ fn send_layout(dev: &mut Option<LiveDisplay>, frame: &[u8]) -> Result<(), Transf
 }
 
 fn classify_layout_response(payload: &[u8]) -> Result<(), Transfer> {
-    match parse_device_response_payload(payload) {
-        Ok(DeviceResponse::Ack(ack)) if ack.ok => Ok(()),
-        Ok(DeviceResponse::Error { code, why }) => {
+    match parse_device_response_with_source(payload) {
+        // R2-02: Only a generic tag-600 OK confirms RunConfig; delayed file-status ACKs indicate desync.
+        Ok((DeviceResponse::Ack(ack), Some(AckSource::Generic))) if ack.ok => Ok(()),
+        Ok((DeviceResponse::Error { code, why }, _)) => {
             let detail = match (code.is_empty(), why.is_empty()) {
                 (false, false) => format!("{code}: {why}"),
                 (false, true) => code,
@@ -1364,12 +1388,12 @@ fn classify_layout_response(payload: &[u8]) -> Result<(), Transfer> {
                 "Device rejected layout frame ({detail})."
             )))
         }
-        Ok(DeviceResponse::Ack(_)) => {
+        Ok((DeviceResponse::Ack(ack), _)) if !ack.ok => {
             log_usb!("WARN", "Device rejected layout frame.");
             Err(Transfer::Rejected("Device rejected layout frame.".to_string()))
         }
-        Ok(other) => Err(Transfer::Failed(format!(
-            "Unexpected layout response: {other:?}"
+        Ok((other, src)) => Err(Transfer::Failed(format!(
+            "Unexpected layout response: {other:?} ({src:?})"
         ))),
         Err(e) => Err(Transfer::Failed(format!("Invalid response frame: {:?}", e))),
     }
@@ -1407,6 +1431,26 @@ struct Restore {
     config_dir: Option<PathBuf>,
     bindings: Vec<ActiveBinding>,
     recover_content: bool,
+    /// Shared across worker restarts (e.g. brightness handoff) so a rejected layout never revives (R2-01).
+    rejected: Arc<AtomicBool>,
+}
+
+impl Restore {
+    fn is_rejected(&self) -> bool {
+        self.rejected.load(Ordering::Acquire)
+    }
+
+    fn mark_rejected(&self) {
+        self.rejected.store(true, Ordering::Release);
+    }
+
+    fn can_recover(&self) -> bool {
+        self.recover_content && !self.is_rejected()
+    }
+
+    fn telemetry_enabled(&self, on: bool) -> bool {
+        on && !self.is_rejected() && !self.bindings.is_empty()
+    }
 }
 
 fn restore_display_with<C>(
@@ -1490,7 +1534,7 @@ enum SyncAction {
 fn apply_sync_outcome(
     result: Result<bool, RestoreError>,
     on: bool,
-    recover_content: bool,
+    restore: &Restore,
     transitions: u64,
     synced: &mut Option<bool>,
     restore_on_wake: &mut bool,
@@ -1509,11 +1553,12 @@ fn apply_sync_outcome(
             SyncAction::Reconcile
         }
         Err(RestoreError::Rejected(e)) => {
-            // LUM-007: Definitive rejection stops retrying until the layout changes.
+            // LUM-007 / R2-01: Retire rejected layout across ticks, resumes, and worker restarts.
             log_usb!(
                 "WARN",
-                &format!("Display rejected restored content ({e}); stopping retries.")
+                &format!("Display rejected restored content ({e}); retiring queued layout.")
             );
+            restore.mark_rejected();
             *restore_on_wake = false;
             *synced = Some(on);
             *backoff = Duration::from_secs(1);
@@ -1525,7 +1570,7 @@ fn apply_sync_outcome(
             if !on {
                 *attempted_off = Some(transitions);
             }
-            *restore_on_wake = recover_content;
+            *restore_on_wake = restore.can_recover();
             *backoff = reconnect_backoff(*backoff);
             SyncAction::Reconnect
         }
@@ -1549,7 +1594,7 @@ fn run_sync_worker(
         .as_ref()
         .map_or_else(|| monitor_power::state().resumes, |display| display.resumes);
     let mut synced = None;
-    let mut restore_on_wake = dev.is_none() && restore.recover_content;
+    let mut restore_on_wake = dev.is_none() && restore.can_recover();
     let mut attempted_off = None;
     let mut backoff = Duration::from_secs(1);
     let mut failures = 0u32;
@@ -1580,7 +1625,7 @@ fn run_sync_worker(
             seen_resumes = state.resumes;
             dev = None;
             synced = None;
-            restore_on_wake = restore.recover_content;
+            restore_on_wake = restore.can_recover();
             backoff = Duration::ZERO;
         }
         let on = state.on();
@@ -1653,7 +1698,7 @@ fn run_sync_worker(
             match apply_sync_outcome(
                 result,
                 on,
-                restore.recover_content,
+                restore,
                 state.transitions,
                 &mut synced,
                 &mut restore_on_wake,
@@ -1668,7 +1713,7 @@ fn run_sync_worker(
                 }
                 SyncAction::Complete => {
                     failures = 0;
-                    if !restore.recover_content {
+                    if !restore.can_recover() {
                         dev = None;
                         if !on {
                             attempted_off = Some(state.transitions);
@@ -1679,7 +1724,7 @@ fn run_sync_worker(
             }
         }
 
-        let telemetry = on && !restore.bindings.is_empty();
+        let telemetry = restore.telemetry_enabled(on);
         if !monitor_power::wait(state, telemetry.then_some(Duration::from_secs(1)), stop) {
             continue;
         }
@@ -1712,7 +1757,7 @@ fn run_sync_worker(
                 &format!("Telemetry paused ({e}); releasing USB session.")
             );
             dev = None;
-            restore_on_wake = restore.recover_content;
+            restore_on_wake = restore.can_recover();
             backoff = Duration::from_secs(1);
             continue;
         }
@@ -1748,7 +1793,7 @@ fn run_sync_worker(
                 );
                 invalidate_usb_channel_cache();
                 dev = None;
-                restore_on_wake = true;
+                restore_on_wake = restore.can_recover();
                 backoff = Duration::from_secs(1);
             }
         }
@@ -1764,6 +1809,7 @@ pub fn start_idle_worker(config_dir: Option<PathBuf>) {
             config_dir,
             bindings: Vec::new(),
             recover_content: false,
+            rejected: Arc::new(AtomicBool::new(false)),
         };
         *worker = Some(SyncWorker::start(None, Arc::new(restore)));
     }
@@ -2039,6 +2085,7 @@ mod sync_tests {
             config_dir: None,
             bindings: vec![],
             recover_content: false,
+            rejected: Arc::new(AtomicBool::new(false)),
         });
         drop(SyncWorker {
             stop,
@@ -2165,6 +2212,13 @@ mod sync_tests {
 
     #[test]
     fn lum_005_superseded_monitor_power_transition_invalidates_synced_state() {
+        let restore = Restore {
+            frame: vec![1],
+            config_dir: None,
+            bindings: vec![],
+            recover_content: true,
+            rejected: Arc::new(AtomicBool::new(false)),
+        };
         // ON -> OFF superseded by rapid wake back ON must clear `synced` so next loop reconciles.
         let mut synced = Some(true);
         let mut restore_on_wake = false;
@@ -2173,7 +2227,7 @@ mod sync_tests {
         let action = apply_sync_outcome(
             Ok(false),
             false,
-            true,
+            &restore,
             7,
             &mut synced,
             &mut restore_on_wake,
@@ -2188,7 +2242,7 @@ mod sync_tests {
         let action = apply_sync_outcome(
             Ok(false),
             true,
-            true,
+            &restore,
             8,
             &mut synced,
             &mut restore_on_wake,
@@ -2200,7 +2254,7 @@ mod sync_tests {
     }
 
     #[test]
-    fn lum_007_firmware_error_classified_as_rejected_and_stops_recovery_retries() {
+    fn lum_007_r2_01_r2_02_rejection_retires_telemetry_and_delayed_file_ack_does_not_confirm_layout() {
         // Explicit DeviceResponse::Error { code: "5", why: "busy" }
         let err_payload = b"\x0a\x02\x08\x01\x12\x08\x08\x05\x12\x04busy";
         assert!(matches!(
@@ -2212,11 +2266,16 @@ mod sync_tests {
             classify_layout_response(b"\x0a\x02\x08\x01"),
             Err(Transfer::Rejected(_))
         ));
-        // Valid OK ACK
+        // Valid generic tag-600 OK ACK
         assert_eq!(
             classify_layout_response(b"\x0a\x02\x08\x01\x12\x00\xc2\x25\x04\x0a\x02ok"),
             Ok(())
         );
+        // R2-02: Delayed file-transmit status (tag 800/801/802) must NOT satisfy RunConfig!
+        assert!(matches!(
+            classify_layout_response(b"\x0a\x02\x08\x01\x82\x32\x00"),
+            Err(Transfer::Failed(_))
+        ));
         // Unrelated response type (DisplayPower) -> Failed (retryable)
         let power_payload = b"\x0a\x02\x08\x01\x12\x00\xc2\x1f\x04\x2a\x02\x10\x19";
         assert!(matches!(
@@ -2224,7 +2283,25 @@ mod sync_tests {
             Err(Transfer::Failed(_))
         ));
 
-        // Recovery stops retrying on definitive rejection without dropping session.
+        // R2-01: Deferred Apply timeout -> reconnect -> rejection retires both recovery and telemetry
+        // across subsequent ticks, power resumes, and worker restarts (e.g. brightness handoff).
+        let restore = Arc::new(Restore {
+            frame: vec![1, 2, 3],
+            config_dir: None,
+            bindings: vec![ActiveBinding {
+                group_id: 100,
+                label_id: 102,
+                sensor: "CPU load".into(),
+                disk: None,
+                history_title: None,
+                memory_bar: false,
+            }],
+            recover_content: true,
+            rejected: Arc::new(AtomicBool::new(false)),
+        });
+        assert!(restore.can_recover());
+        assert!(restore.telemetry_enabled(true));
+
         let mut synced = None;
         let mut restore_on_wake = true;
         let mut attempted_off = None;
@@ -2232,7 +2309,7 @@ mod sync_tests {
         let action = apply_sync_outcome(
             Err(RestoreError::Rejected("bad layout".into())),
             true,
-            true,
+            &restore,
             1,
             &mut synced,
             &mut restore_on_wake,
@@ -2241,8 +2318,70 @@ mod sync_tests {
         );
         assert_eq!(action, SyncAction::Complete);
         assert!(!restore_on_wake);
-        assert_eq!(synced, Some(true));
-        assert_eq!(backoff, Duration::from_secs(1));
+        assert!(!restore.can_recover(), "resume/handoff must not revive rejected layout");
+        assert!(!restore.telemetry_enabled(true), "next tick must not send tag-300 updates for rejected layout");
+
+        // Cloning Restore for worker handoff preserves rejection state.
+        let handed_off = Arc::clone(&restore);
+        assert!(!handed_off.can_recover());
+        assert!(!handed_off.telemetry_enabled(true));
+
+        // A fresh Apply builds a new Restore with rejected=false and re-enables telemetry.
+        let fresh = Restore {
+            frame: vec![4, 5, 6],
+            config_dir: None,
+            bindings: restore.bindings.clone(),
+            recover_content: true,
+            rejected: Arc::new(AtomicBool::new(false)),
+        };
+        assert!(fresh.can_recover());
+        assert!(fresh.telemetry_enabled(true));
+    }
+
+    #[test]
+    fn r2_08_brightness_uses_fresh_preflight_before_read_and_write() {
+        let mut reads = 0usize;
+        let mut writes = 0usize;
+        let mut failed_io = false;
+        // Blocked before read -> zero USB traffic and session flagged for drop.
+        let res = access_brightness_io(
+            &mut (),
+            Some(50),
+            || Err("Close KANALI.exe".into()),
+            |_| {
+                reads += 1;
+                Ok(lumien_protocol::DisplayPower { enabled: true, brightness: 25 })
+            },
+            |_, _| {
+                writes += 1;
+                Ok(())
+            },
+            &mut failed_io,
+        );
+        assert!(res.is_err());
+        assert_eq!((reads, writes), (0, 0));
+        assert!(failed_io);
+
+        // Clean before read, blocked before write -> write suppressed and session flagged for drop.
+        let mut checks = [Ok(()), Err("Close UDB.exe".into())].into_iter();
+        let mut failed_io = false;
+        let res = access_brightness_io(
+            &mut (),
+            Some(75),
+            || checks.next().unwrap(),
+            |_| {
+                reads += 1;
+                Ok(lumien_protocol::DisplayPower { enabled: true, brightness: 25 })
+            },
+            |_, _| {
+                writes += 1;
+                Ok(())
+            },
+            &mut failed_io,
+        );
+        assert!(res.is_err());
+        assert_eq!((reads, writes), (1, 0));
+        assert!(failed_io);
     }
 
     #[test]

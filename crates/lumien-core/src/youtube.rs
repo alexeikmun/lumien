@@ -286,18 +286,21 @@ pub(crate) fn play_prepared_typed(
         let payload = dev
             .read_frame(Duration::from_secs(5))
             .map_err(|e| PlayError::Uncertain(format!("Playback response: {e:?}")))?;
-        match lumien_protocol::parse_device_response_payload(&payload) {
-            Ok(lumien_protocol::DeviceResponse::Ack(ack)) if ack.ok => {}
-            Ok(lumien_protocol::DeviceResponse::Error { code, why }) => {
+        match lumien_protocol::parse_device_response_with_source(&payload) {
+            Ok((lumien_protocol::DeviceResponse::Ack(ack), Some(lumien_protocol::AckSource::Generic)))
+                if ack.ok => {}
+            Ok((lumien_protocol::DeviceResponse::Error { code, why }, _)) => {
                 return Err(PlayError::Rejected(
                     format!("Display rejected video playback ({code} {why})").trim().to_string(),
                 ));
             }
-            Ok(lumien_protocol::DeviceResponse::Ack(_)) => {
+            Ok((lumien_protocol::DeviceResponse::Ack(ack), _)) if !ack.ok => {
                 return Err(PlayError::Rejected("Display rejected video playback".into()));
             }
-            Ok(other) => {
-                return Err(PlayError::Uncertain(format!("Unexpected playback reply: {other:?}")));
+            Ok((other, src)) => {
+                return Err(PlayError::Uncertain(format!(
+                    "Unexpected playback reply: {other:?} ({src:?})"
+                )));
             }
             Err(e) => return Err(PlayError::Uncertain(format!("Playback ACK: {e:?}"))),
         }

@@ -2,19 +2,29 @@
 !include "FileFunc.nsh"
 !include "LogicLib.nsh"
 
-; Ensure installed Lumien binary is closed gracefully before modifying files (LUM-003).
-; Checks exclusive access to binaries inside $INSTDIR instead of force-killing by image name.
+; Ensure installed Lumien binary is closed gracefully before modifying files (LUM-003 / R2-06).
+; Passes $INSTDIR via process-local env var so spaces/parentheses never split PowerShell arguments.
 !macro RequireInstalledLumienClosed
+    System::Call 'kernel32::SetEnvironmentVariableW(w "LUMIEN_CHECK_DIR", w "$INSTDIR") i.r0'
+    ${If} $0 == 0
+        Abort "Could not configure directory check for $INSTDIR."
+    ${EndIf}
     ${Do}
-        nsExec::Exec 'powershell.exe -NoProfile -NonInteractive -Command "& { param($$dir) foreach ($$n in \"lumien.exe\",\"lumien-app.exe\") { $$p = Join-Path $$dir $$n; if (Test-Path -LiteralPath $$p) { try { $$s = [IO.File]::Open($$p, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None); $$s.Close() } catch { exit 1 } } }; exit 0 }" "$INSTDIR"'
+        nsExec::Exec `powershell.exe -NoProfile -NonInteractive -Command "$$dir = $$env:LUMIEN_CHECK_DIR; if ([string]::IsNullOrWhiteSpace($$dir)) { exit 2 }; foreach ($$n in 'lumien.exe','lumien-app.exe') { $$p = Join-Path $$dir $$n; if (Test-Path -LiteralPath $$p) { try { $$s = [IO.File]::Open($$p, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None); $$s.Close() } catch { exit 1 } } }; exit 0"`
         Pop $0
         ${If} $0 == 0
             ${ExitDo}
         ${EndIf}
+        ${If} $0 != 1
+            System::Call 'kernel32::SetEnvironmentVariableW(w "LUMIEN_CHECK_DIR", i 0)'
+            Abort "Could not verify whether Lumien is running in $INSTDIR (exit $0)."
+        ${EndIf}
         IfSilent +2 0
             MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "Lumien is currently running from $INSTDIR.$\r$\n$\r$\nPlease quit Lumien from the system tray so unsaved layout changes can be saved, then click Retry." IDRETRY +2
+        System::Call 'kernel32::SetEnvironmentVariableW(w "LUMIEN_CHECK_DIR", i 0)'
         Abort "Lumien is still running in $INSTDIR. Quit it from the system tray and retry."
     ${Loop}
+    System::Call 'kernel32::SetEnvironmentVariableW(w "LUMIEN_CHECK_DIR", i 0)'
 !macroend
 
 SetCompressor /SOLID lzma

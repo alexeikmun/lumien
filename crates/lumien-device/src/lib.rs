@@ -610,11 +610,21 @@ fn transmit_file_with(
     mut data: impl Read,
     mut transact: impl FnMut(&[u8]) -> Result<Vec<u8>, DeviceError>,
 ) -> Result<(), DeviceError> {
-    let mut exchange = |frame: &[u8], stage: &str| -> Result<(), DeviceError> {
-        match lumien_protocol::parse_device_response_payload(&transact(frame)?)? {
-            lumien_protocol::DeviceResponse::Ack(ack) if ack.ok => Ok(()),
-            lumien_protocol::DeviceResponse::Error { code, why } => Err(DeviceError::Rejected(format!("{stage}: {code} {why}").trim().to_string())),
-            _ => Err(DeviceError::Rejected(format!("{stage}: not acknowledged"))),
+    let mut exchange = |frame: &[u8], stage: &str, expected: lumien_protocol::AckSource| -> Result<(), DeviceError> {
+        match lumien_protocol::parse_device_response_with_source(&transact(frame)?)? {
+            (lumien_protocol::DeviceResponse::Ack(ack), Some(src))
+                if ack.ok && (src == expected || src == lumien_protocol::AckSource::Generic) =>
+            {
+                Ok(())
+            }
+            (lumien_protocol::DeviceResponse::Error { code, why }, _) => {
+                Err(DeviceError::Rejected(format!("{stage}: {code} {why}").trim().to_string()))
+            }
+            (lumien_protocol::DeviceResponse::Ack(ack), _) if !ack.ok => {
+                Err(DeviceError::Rejected(format!("{stage}: not acknowledged")))
+            }
+            // R2-02: Unrelated reply (e.g. DisplayPower, Info, wrong-stage ACK) means stream desync.
+            _ => Err(DeviceError::Protocol(ProtocolError::InvalidResponse)),
         }
     };
     const CHUNK_SIZE: usize = 65536;
@@ -622,17 +632,25 @@ fn transmit_file_with(
     let mut remaining = size as usize;
     let mut crc = 0;
     let mut frame = Vec::new();
-    exchange(&lumien_protocol::encode_file_transmit_begin_frame(file_name, size), "begin")?;
+    exchange(
+        &lumien_protocol::encode_file_transmit_begin_frame(file_name, size),
+        "begin",
+        lumien_protocol::AckSource::FileBegin,
+    )?;
     while remaining != 0 {
         let len = remaining.min(buffer.len());
         let chunk = &mut buffer[..len];
         data.read_exact(chunk).map_err(|e| DeviceError::MediaRead(e.kind()))?;
         crc = lumien_protocol::extend_crc32c(crc, chunk);
         lumien_protocol::encode_file_transmit_data_into(chunk, &mut frame);
-        exchange(&frame, "data")?;
+        exchange(&frame, "data", lumien_protocol::AckSource::FileData)?;
         remaining -= len;
     }
-    exchange(&lumien_protocol::encode_file_transmit_end_frame("media", crc), "end")
+    exchange(
+        &lumien_protocol::encode_file_transmit_end_frame("media", crc),
+        "end",
+        lumien_protocol::AckSource::FileEnd,
+    )
 }
 
 fn take_session_frame(buffered: &mut Vec<u8>) -> Result<Option<Vec<u8>>, DeviceError> {
@@ -691,5 +709,42 @@ mod session_tests {
         assert!(buffer.is_empty());
         buffer.extend_from_slice(b"BAD!1234");
         assert!(take_session_frame(&mut buffer).is_err());
+    }
+
+    #[test]
+    fn r2_02_upload_classifies_unrelated_replies_as_protocol_desync_not_rejected() {
+        let data = vec![0x11; 16];
+        // DisplayPower response during upload begin must yield Protocol(InvalidResponse), not Rejected.
+        let power_payload = b"\x0a\x02\x08\x01\x12\x00\xc2\x1f\x04\x2a\x02\x10\x19";
+        let res = transmit_file_with("clip.h264", data.len() as u32, data.as_slice(), |_| {
+            Ok(power_payload.to_vec())
+        });
+        assert!(matches!(res, Err(DeviceError::Protocol(ProtocolError::InvalidResponse))));
+
+        // Genuine firmware status error (tag 800 status=1 SpaceNotEnough) remains Rejected.
+        let space_err = b"\x0a\x02\x08\x01\x82\x32\x02\x08\x01";
+        let res = transmit_file_with("clip.h264", data.len() as u32, data.as_slice(), |_| {
+            Ok(space_err.to_vec())
+        });
+        assert!(matches!(res, Err(DeviceError::Rejected(msg)) if msg.contains("SpaceNotEnough")));
+
+        // Wrong-stage ACK (tag 802 on begin) is treated as desync.
+        let end_ack = b"\x0a\x02\x08\x01\x92\x32\x00";
+        let res = transmit_file_with("clip.h264", data.len() as u32, data.as_slice(), |_| {
+            Ok(end_ack.to_vec())
+        });
+        assert!(matches!(res, Err(DeviceError::Protocol(ProtocolError::InvalidResponse))));
+
+        // Proper per-stage ACKs (800, 801, 802) succeed.
+        let mut stage_replies = [
+            b"\x0a\x02\x08\x01\x82\x32\x00".as_slice(),
+            b"\x0a\x02\x08\x01\x8a\x32\x00".as_slice(),
+            b"\x0a\x02\x08\x01\x92\x32\x00".as_slice(),
+        ]
+        .into_iter();
+        let res = transmit_file_with("clip.h264", data.len() as u32, data.as_slice(), |_| {
+            Ok(stage_replies.next().unwrap().to_vec())
+        });
+        assert!(res.is_ok());
     }
 }

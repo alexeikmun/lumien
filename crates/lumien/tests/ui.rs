@@ -176,6 +176,7 @@ fn lum_003_tray_quit_prompts_when_dirty_and_exits_immediately_when_clean(cx: &mu
                     hwnd: None,
                     on_quit_confirmed: Some(Arc::new(move || {
                         quit_cb_count.fetch_add(1, Ordering::SeqCst);
+                        true
                     })),
                 },
                 window,
@@ -200,24 +201,58 @@ fn lum_003_tray_quit_prompts_when_dirty_and_exits_immediately_when_clean(cx: &mu
         window.render_frame(cx);
         assert_eq!(quit_count.load(Ordering::SeqCst), 0);
 
-        // Request quit again and choose "Don't save" -> confirms quit.
+        // Request quit again and choose "Don't save" -> confirms quit and locks further edits (R2-03).
         editor.update(cx, |view, cx| view.request_quit(window, cx));
         window.render_frame(cx);
         window.click("unsaved-discard", cx);
         window.render_frame(cx);
         assert_eq!(quit_count.load(Ordering::SeqCst), 1);
+        assert!(editor.read(cx).is_closing());
 
-        // Switch to a clean empty document and request quit -> exits immediately without prompting.
+        // Edits and document commands after confirmed quit are refused.
+        let count_before = editor.read(cx).scene().widgets.len();
+        window.click("add-text", cx);
+        window.click("new-btn", cx);
+        window.render_frame(cx);
+        assert_eq!(editor.read(cx).scene().widgets.len(), count_before);
+    })
+    .unwrap();
+
+    // Open a clean window and confirm quit exits immediately without prompting.
+    let clean_quit = Arc::new(AtomicUsize::new(0));
+    let clean_cb = Arc::clone(&clean_quit);
+    let cfg2 = config_dir.clone();
+    let (handle2, editor2) = open_root_window(cx, move |window, cx| {
+        cx.new(|cx| {
+            EditorView::new(
+                EditorConfig {
+                    config_dir: cfg2,
+                    enable_hardware: false,
+                    hwnd: None,
+                    on_quit_confirmed: Some(Arc::new(move || {
+                        clean_cb.fetch_add(1, Ordering::SeqCst);
+                        true
+                    })),
+                },
+                window,
+                cx,
+            )
+        })
+    });
+    let window_handle2: AnyWindowHandle = handle2.into();
+    cx.update_window(window_handle2, |_, window, cx| {
+        window.render_frame(cx);
         window.click("new-btn", cx);
         window.render_frame(cx);
         window.click("unsaved-discard", cx);
         window.render_frame(cx);
-        assert!(!editor.read(cx).is_dirty());
+        assert!(!editor2.read(cx).is_dirty());
 
-        editor.update(cx, |view, cx| view.request_quit(window, cx));
+        editor2.update(cx, |view, cx| view.request_quit(window, cx));
         window.render_frame(cx);
         assert!(window.try_find("unsaved-discard").is_none());
-        assert_eq!(quit_count.load(Ordering::SeqCst), 2);
+        assert_eq!(clean_quit.load(Ordering::SeqCst), 1);
+        assert!(editor2.read(cx).is_closing());
     })
     .unwrap();
 

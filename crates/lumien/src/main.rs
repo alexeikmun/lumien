@@ -112,7 +112,7 @@ fn main() {
                                     enable_hardware: true,
                                     hwnd: Some(hwnd),
                                     on_quit_confirmed: Some(Arc::new(move || {
-                                        let _ = quit_tx.try_send(AppSignal::QuitConfirmed);
+                                        quit_tx.try_send(AppSignal::QuitConfirmed).is_ok()
                                     })),
                                 },
                                 window,
@@ -151,6 +151,9 @@ fn main() {
                         }
                         AppSignal::Error(title, msg) => {
                             let _ = win_handle.update(cx, |_, window, cx| {
+                                if view.read(cx).is_closing() {
+                                    return;
+                                }
                                 show_hwnd(hwnd);
                                 window.open_alert_dialog(cx, move |alert, _, _| {
                                     alert
@@ -161,9 +164,14 @@ fn main() {
                             });
                         }
                         AppSignal::Tray(TrayCommand::ShowSettings) => {
-                            show_hwnd(hwnd);
-                            #[cfg(debug_assertions)]
-                            println!("SHOWN");
+                            let closing = win_handle
+                                .update(cx, |_, _, cx| view.read(cx).is_closing())
+                                .unwrap_or(true);
+                            if !closing {
+                                show_hwnd(hwnd);
+                                #[cfg(debug_assertions)]
+                                println!("SHOWN");
+                            }
                         }
                         AppSignal::Tray(TrayCommand::SetBrightness(level)) => {
                             let err_tx = signal_tx.clone();

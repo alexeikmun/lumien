@@ -3,7 +3,7 @@
 use crate::assets::ThumbnailCache;
 use crate::canvas::{render_stage, CanvasGesture, StageProps};
 use crate::preview::TelemetrySnapshot;
-use crate::tray::{is_hwnd_active, show_hwnd};
+use crate::tray::{hide_hwnd, is_hwnd_active, show_hwnd};
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
 use gpui_kit::component::color_picker::{ColorPicker, ColorPickerEvent, ColorPickerState};
@@ -33,12 +33,12 @@ use lumien_core::monitor_power;
 use lumien_core::prefs::{load_prefs, save_prefs, BgSubtab, NativePrefs};
 use lumien_core::presets::PresetItem;
 use lumien_core::scene::{
-    check_scene_byte_limit, clamp_geometry, create_widget, empty_scene, format_sensor_unit,
-    is_library_video, is_single_weight_font, is_valid_hex_color, metric_max, new_uuid_v4,
-    normalize_hex, parse_hex_color, parse_scene, sample_scene, sensor_key_for_binding,
-    with_background_file, Scene, Widget, WidgetKind, CANVAS_HEIGHT, CANVAS_WIDTH,
-    DISK_DEFAULT_BAR_COLOR, DISK_DEFAULT_DRIVE, DISK_DEFAULT_TRACK_COLOR, FONT_FAMILIES, SENSORS,
-    SOLID_SWATCHES,
+    check_scene_byte_limit, clamp_geometry, create_widget, empty_scene, estimated_scene_bytes,
+    format_sensor_unit, is_library_video, is_single_weight_font, is_valid_hex_color, metric_max,
+    new_uuid_v4, normalize_hex, parse_hex_color, parse_scene, sample_scene,
+    sensor_key_for_binding, with_background_file, Scene, Widget, WidgetKind, CANVAS_HEIGHT,
+    CANVAS_WIDTH, DISK_DEFAULT_BAR_COLOR, DISK_DEFAULT_DRIVE, DISK_DEFAULT_TRACK_COLOR,
+    FONT_FAMILIES, MAX_SCENE_BYTES, SENSORS, SOLID_SWATCHES,
 };
 use lumien_core::video_gallery::Video;
 use lumien_core::worker::{self, Sensor};
@@ -129,7 +129,14 @@ pub struct EditorConfig {
     pub config_dir: PathBuf,
     pub enable_hardware: bool,
     pub hwnd: Option<isize>,
-    pub on_quit_confirmed: Option<Arc<dyn Fn() + Send + Sync>>,
+    pub on_quit_confirmed: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FileOp {
+    Idle,
+    Opening,
+    Saving,
 }
 
 #[derive(Clone)]
@@ -262,8 +269,9 @@ pub struct EditorView {
     brightness_busy: bool,
 
     busy: bool,
-    file_busy: bool,
+    file_op: FileOp,
     pending_quit_after_save: bool,
+    closing: bool,
     youtube_busy: bool,
     starting: bool,
     status: String,
@@ -393,7 +401,7 @@ impl EditorView {
         let mut subs = Vec::new();
 
         subs.push(cx.subscribe_in(&doc_name_input, window, |this, state, event, _, cx| {
-            if this.syncing_controls {
+            if this.syncing_controls || this.closing {
                 return;
             }
             match event {
@@ -403,6 +411,9 @@ impl EditorView {
                 InputEvent::Change => {
                     let mut next = (*this.history.scene).clone();
                     next.name = state.read(cx).value().chars().take(120).collect();
+                    if !this.check_scene_fits_limit(&next, false, cx) {
+                        return;
+                    }
                     this.history.preview(next);
                     cx.notify();
                 }
@@ -649,8 +660,9 @@ impl EditorView {
             brightness_draft: None,
             brightness_busy: false,
             busy: false,
-            file_busy: false,
+            file_op: FileOp::Idle,
             pending_quit_after_save: false,
+            closing: false,
             youtube_busy: false,
             starting: enable_hw,
             status: "Ready".into(),
@@ -709,6 +721,26 @@ impl EditorView {
 
     pub fn scene(&self) -> &Scene {
         &self.history.scene
+    }
+
+    pub fn is_closing(&self) -> bool {
+        self.closing
+    }
+
+    fn file_busy(&self) -> bool {
+        self.file_op != FileOp::Idle
+    }
+
+    /// Enforces the 15 MB serialized JSON ceiling on growing edits without taxing normal scenes (R2-07).
+    fn check_scene_fits_limit(&mut self, candidate: &Scene, exact: bool, cx: &mut Context<Self>) -> bool {
+        if exact || estimated_scene_bytes(candidate) >= MAX_SCENE_BYTES / 3 {
+            if let Err(err) = check_scene_byte_limit(candidate) {
+                self.status = err;
+                cx.notify();
+                return false;
+            }
+        }
+        true
     }
 
     pub fn is_dirty(&self) -> bool {
@@ -1201,6 +1233,9 @@ impl EditorView {
     }
 
     fn preview_widget_edit(&mut self, mutate: impl FnOnce(&mut Widget), cx: &mut Context<Self>) {
+        if self.closing {
+            return;
+        }
         let Some(w_id) = self.single_selected().map(|w| w.id.clone()) else {
             return;
         };
@@ -1213,6 +1248,9 @@ impl EditorView {
             .map(|(_, id)| id.clone())
             .unwrap_or(w_id);
         let next = self.map_widget(&self.history.scene, &target_id, mutate);
+        if !self.check_scene_fits_limit(&next, false, cx) {
+            return;
+        }
         self.history.preview(next);
         cx.notify();
     }
@@ -1222,11 +1260,20 @@ impl EditorView {
         final_mutate: Option<impl FnOnce(&mut Widget)>,
         cx: &mut Context<Self>,
     ) {
+        if self.closing {
+            self.edit_before = None;
+            return;
+        }
         let Some((before, id)) = self.edit_before.take() else {
             return;
         };
         if let Some(f) = final_mutate {
             let next = self.map_widget(&self.history.scene, &id, f);
+            if !self.check_scene_fits_limit(&next, false, cx) {
+                self.history.preview(before);
+                cx.notify();
+                return;
+            }
             self.history.commit(next, Some(before));
         } else {
             let next = Arc::clone(&self.history.scene);
@@ -1264,6 +1311,12 @@ impl EditorView {
     }
 
     fn commit_scene(&mut self, next: Scene, window: &mut Window, cx: &mut Context<Self>) {
+        if self.closing {
+            return;
+        }
+        if !self.check_scene_fits_limit(&next, false, cx) {
+            return;
+        }
         self.flush_pending_color_commit();
         self.history.commit(next, None);
         self.cancel_startup_if_edited();
@@ -1396,6 +1449,9 @@ impl EditorView {
     }
 
     pub fn toggle_scene_flag(&mut self, id: &str, cx: &mut Context<Self>) {
+        if self.closing {
+            return;
+        }
         self.flush_pending_color_commit();
         let mut next = (*self.history.scene).clone();
         match id {
@@ -1499,6 +1555,11 @@ impl EditorView {
     }
 
     pub fn handle_viewport_mouse_move(&mut self, e: &MouseMoveEvent, cx: &mut Context<Self>) {
+        if self.closing {
+            self.pan_drag = None;
+            self.gesture = None;
+            return;
+        }
         if !e.dragging() {
             if self.pan_drag.is_some() || self.gesture.is_some() {
                 self.end_viewport_pointer(cx);
@@ -1627,15 +1688,25 @@ impl EditorView {
     }
 
     fn insert_widget(&mut self, w: Widget, window: &mut Window, cx: &mut Context<Self>) {
+        if self.closing {
+            return;
+        }
         let id = w.id.clone();
         let mut next = (*self.history.scene).clone();
         next.widgets.push(w);
+        // R2-07: Check serialized 15 MB ceiling before mutating selection or history.
+        if !self.check_scene_fits_limit(&next, true, cx) {
+            return;
+        }
         self.selected.clear();
         self.selected.insert(id);
         self.commit_scene(next, window, cx);
     }
 
     fn undo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.closing {
+            return;
+        }
         self.flush_pending_color_commit();
         if self.history.undo() {
             let valid: HashSet<String> = self
@@ -1655,6 +1726,9 @@ impl EditorView {
     }
 
     fn redo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.closing {
+            return;
+        }
         self.flush_pending_color_commit();
         if self.history.redo() {
             let valid: HashSet<String> = self
@@ -1674,6 +1748,9 @@ impl EditorView {
     }
 
     fn duplicate(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.closing {
+            return;
+        }
         let sel: Vec<_> = self
             .history
             .scene
@@ -1704,10 +1781,8 @@ impl EditorView {
         let mut next = (*self.history.scene).clone();
         next.widgets.extend(copies);
         let moved = move_widgets(&next, &new_ids, 20, 20);
-        // LUM-011: Reject edits that would push serialized scene JSON past the 15 MB save ceiling.
-        if let Err(err) = check_scene_byte_limit(&moved) {
-            self.status = err;
-            cx.notify();
+        // LUM-011 / R2-07: Reject edits that would push serialized scene JSON past the 15 MB save ceiling.
+        if !self.check_scene_fits_limit(&moved, true, cx) {
             return;
         }
         self.selected = new_ids;
@@ -1715,6 +1790,9 @@ impl EditorView {
     }
 
     fn remove_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.closing {
+            return;
+        }
         let before_len = self.history.scene.widgets.len();
         let mut next = (*self.history.scene).clone();
         next.widgets
@@ -1833,7 +1911,7 @@ impl EditorView {
     }
 
     fn request_new_layout(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.file_busy {
+        if self.closing || self.file_busy() {
             return;
         }
         if self.is_dirty() {
@@ -1844,10 +1922,10 @@ impl EditorView {
     }
 
     fn select_layout(&mut self, path: String, window: &mut Window, cx: &mut Context<Self>) {
-        if self.file_busy {
+        if self.closing || self.file_busy() {
             return;
         }
-        self.file_busy = true;
+        self.file_op = FileOp::Opening;
         self.status = "Opening layout…".into();
         cx.notify();
 
@@ -1872,7 +1950,10 @@ impl EditorView {
             let _ = cx.update(|window, cx| {
                 if let Some(view) = weak.upgrade() {
                     view.update(cx, |this, cx| {
-                        this.file_busy = false;
+                        this.file_op = FileOp::Idle;
+                        if this.closing {
+                            return;
+                        }
                         match outcome {
                             Ok((parsed, opened_path)) => {
                                 if this.is_dirty() {
@@ -1960,14 +2041,29 @@ impl EditorView {
         });
     }
 
-    /// Routes tray quit through dirty-document protection and waits for any in-flight save (LUM-003).
+    /// Routes tray quit through dirty-document protection and waits for any in-flight save (LUM-003 / R2-03 / R2-05).
     pub fn request_quit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.flush_pending_color_commit();
-        if self.file_busy {
-            self.pending_quit_after_save = true;
-            self.status = "Waiting for save to finish before quitting…".into();
-            cx.notify();
+        if self.closing {
             return;
+        }
+        self.flush_pending_color_commit();
+        match self.file_op {
+            FileOp::Opening => {
+                // R2-05: Never arm pending_quit_after_save while opening a file.
+                if let Some(hwnd) = self.config.hwnd {
+                    show_hwnd(hwnd);
+                }
+                self.status = "Finish opening the layout before quitting.".into();
+                cx.notify();
+                return;
+            }
+            FileOp::Saving => {
+                self.pending_quit_after_save = true;
+                self.status = "Waiting for save to finish before quitting…".into();
+                cx.notify();
+                return;
+            }
+            FileOp::Idle => {}
         }
         if self.is_dirty() {
             if let Some(hwnd) = self.config.hwnd {
@@ -1975,15 +2071,35 @@ impl EditorView {
             }
             self.open_unsaved_dialog(PendingDocAction::Quit, window, cx);
         } else {
-            self.confirm_quit();
+            self.confirm_quit(cx);
         }
     }
 
-    fn confirm_quit(&mut self) {
-        self.pending_quit_after_save = false;
-        if let Some(cb) = &self.config.on_quit_confirmed {
-            cb();
+    fn confirm_quit(&mut self, cx: &mut Context<Self>) {
+        if self.closing {
+            return;
         }
+        // R2-03: Enter closing state synchronously and hide window before posting QuitConfirmed.
+        self.closing = true;
+        self.pending_quit_after_save = false;
+        self.gesture = None;
+        self.pan_drag = None;
+        if let Some(hwnd) = self.config.hwnd {
+            hide_hwnd(hwnd);
+        }
+        let delivered = self
+            .config
+            .on_quit_confirmed
+            .as_ref()
+            .is_none_or(|cb| cb());
+        if !delivered {
+            self.closing = false;
+            if let Some(hwnd) = self.config.hwnd {
+                show_hwnd(hwnd);
+            }
+            self.status = "Could not confirm quit; please try again.".into();
+        }
+        cx.notify();
     }
 
     fn apply_pending_doc_action(
@@ -1992,12 +2108,15 @@ impl EditorView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.closing {
+            return;
+        }
         match pending {
             PendingDocAction::New => self.replace_document(empty_scene(), None, true, window, cx),
             PendingDocAction::Open { scene, path } => {
                 self.replace_document(*scene, Some(PathBuf::from(path)), true, window, cx)
             }
-            PendingDocAction::Quit => self.confirm_quit(),
+            PendingDocAction::Quit => self.confirm_quit(cx),
         }
     }
 
@@ -2033,7 +2152,8 @@ impl EditorView {
             None => format!("Saved to {saved_path}"),
         };
         let deferred_quit = std::mem::take(&mut self.pending_quit_after_save);
-        let next_action = after.or_else(|| deferred_quit.then_some(PendingDocAction::Quit));
+        // R2-05: A Quit requested during Save takes priority over an earlier New/Open continuation.
+        let next_action = deferred_quit.then_some(PendingDocAction::Quit).or(after);
         if let Some(pending) = next_action {
             // LUM-002: Never discard edits made while the save was in flight.
             if edited_during_save || self.is_dirty() {
@@ -2056,7 +2176,7 @@ impl EditorView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.file_busy {
+        if self.closing || self.file_busy() {
             return;
         }
         self.flush_pending_color_commit();
@@ -2085,12 +2205,17 @@ impl EditorView {
                 return;
             }
         };
+        if content.len() > MAX_SCENE_BYTES {
+            self.status = "Layout exceeds 15 MB".into();
+            cx.notify();
+            return;
+        }
         let existing_path = (!save_as).then(|| self.file_path.clone()).flatten();
         if let Some(target) = existing_path {
             self.finish_save(target, true, content, submitted, snapshot, after, window, cx);
             return;
         }
-        self.file_busy = true;
+        self.file_op = FileOp::Saving;
         cx.notify();
         let suggested: String = snapshot
             .name
@@ -2116,7 +2241,10 @@ impl EditorView {
             let _ = cx.update(|window, cx| {
                 if let Some(view) = weak.upgrade() {
                     view.update(cx, |this, cx| {
-                        this.file_busy = false;
+                        this.file_op = FileOp::Idle;
+                        if this.closing {
+                            return;
+                        }
                         let Some(chosen_path) = chosen else {
                             this.pending_quit_after_save = false;
                             this.status = "Save cancelled".into();
@@ -2225,7 +2353,10 @@ impl EditorView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.file_busy = true;
+        if self.closing {
+            return;
+        }
+        self.file_op = FileOp::Saving;
         self.status = "Saving layout…".into();
         cx.notify();
 
@@ -2257,7 +2388,10 @@ impl EditorView {
             let _ = cx.update(|window, cx| {
                 if let Some(view) = weak.upgrade() {
                     view.update(cx, |this, cx| {
-                        this.file_busy = false;
+                        this.file_op = FileOp::Idle;
+                        if this.closing {
+                            return;
+                        }
                         match outcome {
                             Ok((saved_path, layouts, remember_err)) => {
                                 this.complete_after_save(
@@ -2290,6 +2424,9 @@ impl EditorView {
     }
 
     fn apply_to_display(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.closing {
+            return;
+        }
         self.flush_pending_color_commit();
         self.dispatch_apply_scene(Arc::clone(&self.history.scene), true, true, window, cx);
     }
@@ -2889,7 +3026,7 @@ impl EditorView {
     fn render_topbar(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme();
         let dirty = self.is_dirty();
-        let doc_locked = self.file_busy;
+        let doc_locked = self.closing || self.file_busy();
         let save_label = if dirty {
             "Unsaved"
         } else if self.file_path.is_some() {
@@ -5009,7 +5146,9 @@ mod tests {
         });
 
         let quit_count = Arc::new(AtomicUsize::new(0));
+        let quit_allow = Arc::new(std::sync::atomic::AtomicBool::new(true));
         let quit_cb = Arc::clone(&quit_count);
+        let quit_cb_allow = Arc::clone(&quit_allow);
         let cfg = config_dir.clone();
         let mut content = None;
         let win = cx.open_window(size(px(1280.), px(900.)), |window, cx: &mut Context<Root>| {
@@ -5020,7 +5159,11 @@ mod tests {
                         enable_hardware: false,
                         hwnd: None,
                         on_quit_confirmed: Some(Arc::new(move || {
+                            if !quit_cb_allow.load(Ordering::SeqCst) {
+                                return false;
+                            }
                             quit_cb.fetch_add(1, Ordering::SeqCst);
+                            true
                         })),
                     },
                     window,
@@ -5062,17 +5205,18 @@ mod tests {
             window.render_frame(cx);
             assert_eq!(editor.read(cx).scene().widgets[0].x, expected_x);
 
-            // LUM-003: Tray quit while a save is in flight defers until save finishes cleanly.
-            let clean_submitted = Arc::clone(&editor.read(cx).history.scene);
+            // R2-05: Quit requested during FileOp::Opening must NOT arm pending_quit_after_save.
+            let open_submitted = Arc::clone(&editor.read(cx).history.scene);
             editor.update(cx, |view, cx| {
-                view.file_busy = true;
+                view.file_op = FileOp::Opening;
                 view.request_quit(window, cx);
+                assert!(!view.pending_quit_after_save);
                 assert_eq!(quit_count.load(Ordering::SeqCst), 0);
-                assert!(view.pending_quit_after_save);
-                view.file_busy = false;
+                view.file_op = FileOp::Idle;
+                // A later ordinary Save must NOT close the app.
                 view.complete_after_save(
-                    &clean_submitted,
-                    (*clean_submitted).clone(),
+                    &open_submitted,
+                    (*open_submitted).clone(),
                     config_dir.join("a.lumien.json").to_string_lossy().into_owned(),
                     None,
                     None,
@@ -5081,9 +5225,11 @@ mod tests {
                     cx,
                 );
             });
-            assert_eq!(quit_count.load(Ordering::SeqCst), 1);
+            assert_eq!(quit_count.load(Ordering::SeqCst), 0);
+            assert!(!editor.read(cx).is_closing());
 
-            // LUM-011: Duplicating a widget that would push scene JSON > 15 MB is rejected cleanly.
+            // LUM-011 / R2-07: Duplicate, add_widget, add_sensor, and growing text edit near 15 MB
+            // are all rejected without changing selection or history.
             let mut huge = empty_scene();
             let mut w = create_widget(WidgetKind::Text, 100, 100);
             w.extra.insert(
@@ -5102,6 +5248,87 @@ mod tests {
                 assert!(view.selected.contains(&wid));
                 assert!(view.status.contains("15 MB"));
             });
+
+            // Build a valid scene just under 15 MB so adding a widget or growing text exceeds limit.
+            let mut near_limit = empty_scene();
+            let mut w = create_widget(WidgetKind::Text, 100, 100);
+            w.extra.insert("blob".into(), serde_json::Value::String(String::new()));
+            near_limit.widgets.push(w);
+            let overhead = serde_json::to_string_pretty(&near_limit).unwrap().len();
+            near_limit.widgets[0].extra.insert(
+                "blob".into(),
+                serde_json::Value::String("a".repeat(MAX_SCENE_BYTES - overhead - 20)),
+            );
+            assert!(check_scene_byte_limit(&near_limit).is_ok());
+            let near_id = near_limit.widgets[0].id.clone();
+            editor.update(cx, |view, cx| {
+                view.replace_document(near_limit, None, false, window, cx);
+                view.selected.insert(near_id.clone());
+                let past_before = view.history.past.len();
+                view.add_widget(WidgetKind::Text, window, cx);
+                assert_eq!(view.scene().widgets.len(), 1);
+                assert_eq!(view.history.past.len(), past_before);
+                assert!(view.selected.contains(&near_id));
+
+                view.add_sensor("CPU load", "CPU", "0", window, cx);
+                assert_eq!(view.scene().widgets.len(), 1);
+                assert_eq!(view.history.past.len(), past_before);
+
+                let text_before = view.scene().widgets[0].text.clone();
+                view.preview_widget_edit(|item| item.text = "b".repeat(100), cx);
+                assert_eq!(view.scene().widgets[0].text, text_before);
+            });
+
+            // R2-03: Failed quit signal delivery rolls back closing and keeps editing enabled.
+            quit_allow.store(false, Ordering::SeqCst);
+            let clean_submitted = Arc::clone(&editor.read(cx).history.scene);
+            editor.update(cx, |view, cx| {
+                view.complete_after_save(
+                    &clean_submitted,
+                    (*clean_submitted).clone(),
+                    config_dir.join("a.lumien.json").to_string_lossy().into_owned(),
+                    None,
+                    None,
+                    None,
+                    window,
+                    cx,
+                );
+                view.request_quit(window, cx);
+                assert!(!view.is_closing(), "failed signal delivery must roll back closing");
+            });
+
+            // LUM-003 / R2-03 / R2-05: Quit during Save->New takes priority over New, sets closing,
+            // and refuses subsequent edits.
+            quit_allow.store(true, Ordering::SeqCst);
+            let save_submitted = Arc::clone(&editor.read(cx).history.scene);
+            editor.update(cx, |view, cx| {
+                view.file_op = FileOp::Saving;
+                view.request_quit(window, cx);
+                assert_eq!(quit_count.load(Ordering::SeqCst), 0);
+                assert!(view.pending_quit_after_save);
+                view.file_op = FileOp::Idle;
+                view.complete_after_save(
+                    &save_submitted,
+                    (*save_submitted).clone(),
+                    config_dir.join("a.lumien.json").to_string_lossy().into_owned(),
+                    None,
+                    None,
+                    Some(PendingDocAction::New),
+                    window,
+                    cx,
+                );
+            });
+            assert_eq!(quit_count.load(Ordering::SeqCst), 1);
+            assert!(editor.read(cx).is_closing());
+
+            // While closing, further edits and duplicate quit calls are ignored.
+            let count_before = editor.read(cx).scene().widgets.len();
+            editor.update(cx, |view, cx| {
+                view.add_widget(WidgetKind::Text, window, cx);
+                view.request_quit(window, cx);
+            });
+            assert_eq!(editor.read(cx).scene().widgets.len(), count_before);
+            assert_eq!(quit_count.load(Ordering::SeqCst), 1);
         })
         .unwrap();
 

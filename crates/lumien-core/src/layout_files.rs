@@ -294,10 +294,12 @@ pub fn save_layout_to_path(
     if overwrite_existing && !store.contains(&path)? {
         return Err("Choose a saved layout before overwriting it".into());
     }
-    atomic_write(
-        &path,
-        &serde_json::to_string_pretty(&value).map_err(|e| e.to_string())?,
-    )?;
+    let output = serde_json::to_string_pretty(&value).map_err(|e| e.to_string())?;
+    // R2-07: Enforce MAX_BYTES on the exact pretty-printed bytes that will be written and reopened.
+    if output.len() > MAX_BYTES {
+        return Err("Layout exceeds 15 MB".into());
+    }
+    atomic_write(&path, &output)?;
     register(config_dir, store, &path)?;
     Ok(path.to_string_lossy().into_owned())
 }
@@ -353,12 +355,17 @@ mod tests {
         let root = std::env::temp_dir().join(format!("lumien-reserved-names-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         let config_dir = root.join("config");
+        let presets_dir = config_dir.join("presets");
         let other_dir = root.join("layouts");
+        // R2-09: Create config_dir and config_dir/presets BEFORE negative assertions so the test
+        // cannot pass due to missing-parent I/O errors.
+        fs::create_dir_all(&presets_dir).unwrap();
         fs::create_dir_all(&other_dir).unwrap();
         let store = LayoutStore::default();
         let content =
             r#"{"version":2,"width":2240,"height":1080,"name":"Test","widgets":[]}"#;
 
+        // Fresh (not yet existing) reserved names inside config_dir must fail with the exact guard error.
         for name in [
             "layout-catalog.json",
             "recent-layout.json",
@@ -367,20 +374,30 @@ mod tests {
             "monitor-power-restore",
         ] {
             let target = config_dir.join(name);
-            assert!(
-                save_layout_to_path(&config_dir, &store, content, target.clone(), false).is_err(),
-                "expected reserved rejection for {name}"
-            );
+            let err = save_layout_to_path(&config_dir, &store, content, target.clone(), false)
+                .unwrap_err();
+            assert_eq!(err, "This filename is used by Lumien settings", "name={name}");
             assert!(!target.exists(), "reserved target must not be written");
             assert!(!store.contains(&target).unwrap(), "reserved target must not be registered");
         }
 
-        // Preset metadata files inside config_dir/presets are also reserved.
-        let preset_meta = config_dir.join("presets").join("catalog.json");
-        assert!(save_layout_to_path(&config_dir, &store, content, preset_meta, false).is_err());
+        // Pre-existing sentinel metadata files inside config_dir and presets/ must stay intact.
+        for target in [
+            config_dir.join("recent-layout.json"),
+            config_dir.join("layout-catalog.json"),
+            presets_dir.join("catalog.json"),
+            presets_dir.join("active_preset.txt"),
+        ] {
+            fs::write(&target, b"sentinel").unwrap();
+            let err = save_layout_to_path(&config_dir, &store, content, target.clone(), false)
+                .unwrap_err();
+            assert_eq!(err, "This filename is used by Lumien settings");
+            assert_eq!(fs::read(&target).unwrap(), b"sentinel");
+            assert!(!store.contains(&target).unwrap());
+            fs::remove_file(&target).unwrap();
+        }
 
         // Ordinary filename in config_dir succeeds.
-        fs::create_dir_all(&config_dir).unwrap();
         let normal = config_dir.join("my-layout.json");
         let saved = save_layout_to_path(&config_dir, &store, content, normal.clone(), false).unwrap();
         assert_eq!(PathBuf::from(&saved), normal);
@@ -389,6 +406,32 @@ mod tests {
         let outside = other_dir.join("recent-layout.json");
         assert!(save_layout_to_path(&config_dir, &store, content, outside.clone(), false).is_ok());
         assert!(read_layout(&outside).is_ok());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn r2_07_compact_json_expanding_past_15mb_on_pretty_print_is_rejected_preserving_old_file() {
+        let root = std::env::temp_dir().join(format!("lumien-pretty-cap-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let config_dir = root.join("config");
+        fs::create_dir_all(&config_dir).unwrap();
+        let store = LayoutStore::default();
+        let target = config_dir.join("existing.lumien.json");
+        fs::write(&target, "previous-good-file").unwrap();
+        store.insert(target.clone()).unwrap();
+
+        // Compact JSON just under 15 MB whose pretty-printed whitespace pushes it past 15 MB.
+        let blob = "x".repeat(MAX_BYTES - 120);
+        let compact = format!(
+            r#"{{"version":2,"width":2240,"height":1080,"name":"Big","widgets":[],"a":1,"b":2,"c":3,"d":4,"e":5,"blob":"{blob}"}}"#
+        );
+        assert!(compact.len() < MAX_BYTES, "input must be under 15 MB compact");
+
+        let err = save_layout_to_path(&config_dir, &store, &compact, target.clone(), true)
+            .unwrap_err();
+        assert_eq!(err, "Layout exceeds 15 MB");
+        assert_eq!(fs::read_to_string(&target).unwrap(), "previous-good-file");
 
         let _ = fs::remove_dir_all(&root);
     }

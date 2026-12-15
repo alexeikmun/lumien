@@ -351,23 +351,29 @@ pub struct DisplayPower {
     pub brightness: u8,
 }
 
-fn visit_fields(mut bytes: &[u8], mut field: impl FnMut(u64, u64, Option<&[u8]>) -> Result<(), ProtocolError>) -> Result<(), ProtocolError> {
+fn visit_fields(
+    mut bytes: &[u8],
+    mut field: impl FnMut(u64, u8, u64, Option<&[u8]>) -> Result<(), ProtocolError>,
+) -> Result<(), ProtocolError> {
     while !bytes.is_empty() {
         let (tag, start) = decode_varint(bytes, 0)?;
         bytes = &bytes[start..];
-        match tag & 7 {
+        let wire = (tag & 7) as u8;
+        match wire {
             0 => {
                 let (value, end) = decode_varint(bytes, 0)?;
-                field(tag >> 3, value, None)?;
+                field(tag >> 3, 0, value, None)?;
                 bytes = &bytes[end..];
             }
             2 => {
                 let (body, end) = response_body(bytes, 0)?;
-                field(tag >> 3, 0, Some(body))?;
+                field(tag >> 3, 2, 0, Some(body))?;
                 bytes = &bytes[end..];
             }
-            wire @ (1 | 5) => {
-                bytes = bytes.get(if wire == 1 { 8.. } else { 4.. }).ok_or(ProtocolError::InvalidResponse)?;
+            1 | 5 => {
+                let len = if wire == 1 { 8 } else { 4 };
+                bytes = bytes.get(len..).ok_or(ProtocolError::InvalidResponse)?;
+                field(tag >> 3, wire, 0, None)?;
             }
             _ => return Err(ProtocolError::InvalidResponse),
         }
@@ -384,13 +390,13 @@ fn response_body(bytes: &[u8], offset: usize) -> Result<(&[u8], usize), Protocol
 
 fn parse_display_power_config(config: &[u8]) -> Result<Option<DisplayPower>, ProtocolError> {
     let mut display = None;
-    visit_fields(config, |tag, _, body| {
+    visit_fields(config, |tag, _, _, body| {
         if let (5, Some(body)) = (tag, body) {
             let mut power = DisplayPower { enabled: false, brightness: 0 };
-            visit_fields(body, |tag, value, bytes| {
-                match (tag, bytes) {
-                    (1, None) if value <= 1 => power.enabled = value == 1,
-                    (2, None) if value <= 100 => power.brightness = value as u8,
+            visit_fields(body, |tag, wire, value, _| {
+                match (tag, wire) {
+                    (1, 0) if value <= 1 => power.enabled = value == 1,
+                    (2, 0) if value <= 100 => power.brightness = value as u8,
                     (1 | 2, _) => return Err(ProtocolError::InvalidResponse),
                     _ => {}
                 }
@@ -565,38 +571,58 @@ pub fn parse_device_response(frame_bytes: &[u8]) -> Result<DeviceResponse, Proto
     parse_device_response_payload(payload)
 }
 
+/// Identifies which `RspPackagePb` tag produced a positive acknowledgment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AckSource {
+    Auth,
+    Generic,
+    FileBegin,
+    FileData,
+    FileEnd,
+}
+
 pub fn parse_device_response_payload(payload: &[u8]) -> Result<DeviceResponse, ProtocolError> {
+    parse_device_response_with_source(payload).map(|(rsp, _)| rsp)
+}
+
+pub fn parse_device_response_with_source(
+    payload: &[u8],
+) -> Result<(DeviceResponse, Option<AckSource>), ProtocolError> {
     let mut version = 0;
     let mut ok = false;
+    let mut ack_source = None;
     let mut device_info = None;
     let mut display_power = None;
     let mut err_code = String::new();
     let mut err_why = String::new();
 
-    visit_fields(payload, |field_num, _, body| {
-        match (field_num, body) {
-            (1, Some(body)) => {
-                visit_fields(body, |tag, v, bytes| {
-                    if let (1, None) = (tag, bytes) {
+    visit_fields(payload, |field_num, wire, _, body| {
+        match (field_num, wire, body) {
+            (1, 2, Some(body)) => {
+                visit_fields(body, |tag, w, v, _| {
+                    if tag == 1 {
+                        if w != 0 {
+                            return Err(ProtocolError::InvalidResponse);
+                        }
                         version = u32::try_from(v).map_err(|_| ProtocolError::InvalidResponse)?;
                     }
                     Ok(())
                 })?;
             }
-            (2, Some(body)) => {
-                visit_fields(body, |tag, value, bytes| {
-                    match (tag, bytes) {
-                        (1, Some(code)) => err_code = String::from_utf8_lossy(code).into_owned(),
-                        (1, None) if value != 0 => err_code = (value as i32).to_string(),
-                        (2, Some(why)) => err_why = String::from_utf8_lossy(why).into_owned(),
+            (2, 2, Some(body)) => {
+                visit_fields(body, |tag, w, value, bytes| {
+                    match (tag, w, bytes) {
+                        (1, 2, Some(code)) => err_code = String::from_utf8_lossy(code).into_owned(),
+                        (1, 0, None) if value != 0 => err_code = (value as i32).to_string(),
+                        (2, 2, Some(why)) => err_why = String::from_utf8_lossy(why).into_owned(),
                         _ => {}
                     }
                     Ok(())
                 })?;
             }
-            (500, Some(body)) => {
+            (500, 2, Some(body)) => {
                 let mut info = DeviceInfo::default();
-                visit_fields(body, |tag, _, bytes| {
+                visit_fields(body, |tag, _, _, bytes| {
                     if let Some(s) = bytes {
                         let val = String::from_utf8_lossy(s).into_owned();
                         match tag {
@@ -614,26 +640,40 @@ pub fn parse_device_response_payload(payload: &[u8]) -> Result<DeviceResponse, P
                 })?;
                 device_info = Some(info);
             }
-            (504, Some(body)) => {
+            (504, 2, Some(body)) => {
                 display_power = parse_display_power_config(body)?;
             }
-            (501 | 600, Some(body)) => {
-                if body == [0x0a, 0x02, b'o', b'k'] {
-                    ok = true;
-                }
+            (501, 2, Some(b"\x0a\x02ok")) => {
+                ok = true;
+                ack_source = Some(AckSource::Auth);
             }
-            (800..=802, Some(body)) => {
+            (600, 2, Some(b"\x0a\x02ok")) => {
+                ok = true;
+                ack_source = Some(AckSource::Generic);
+            }
+            (501 | 600, 2, Some(_)) => {}
+            (tag @ 800..=802, 2, Some(body)) => {
                 let mut status = 0u32;
-                visit_fields(body, |tag, val, bytes| {
-                    if let (1, None) = (tag, bytes) {
+                visit_fields(body, |f, w, val, _| {
+                    if f == 1 {
+                        // R2-04: Reject non-varint wire types for status field 1 instead of defaulting to 0.
+                        if w != 0 {
+                            return Err(ProtocolError::InvalidResponse);
+                        }
                         status = u32::try_from(val).map_err(|_| ProtocolError::InvalidResponse)?;
                     }
                     Ok(())
                 })?;
                 if status == 0 {
                     ok = true;
+                    ack_source = Some(match tag {
+                        800 => AckSource::FileBegin,
+                        801 => AckSource::FileData,
+                        _ => AckSource::FileEnd,
+                    });
                 } else {
                     ok = false;
+                    ack_source = None;
                     err_code = match status {
                         1 => "SpaceNotEnough".to_string(),
                         2 => "FileError".to_string(),
@@ -642,7 +682,7 @@ pub fn parse_device_response_payload(payload: &[u8]) -> Result<DeviceResponse, P
                     };
                 }
             }
-            (1 | 2 | 500 | 501 | 504 | 600 | 800..=802, None) => {
+            (1 | 2 | 500 | 501 | 504 | 600 | 800..=802, _, _) => {
                 return Err(ProtocolError::InvalidResponse);
             }
             _ => {}
@@ -651,17 +691,17 @@ pub fn parse_device_response_payload(payload: &[u8]) -> Result<DeviceResponse, P
     })?;
 
     if !err_code.is_empty() || !err_why.is_empty() {
-        return Ok(DeviceResponse::Error { code: err_code, why: err_why });
+        return Ok((DeviceResponse::Error { code: err_code, why: err_why }, None));
     }
 
     if let Some(info) = device_info {
-        return Ok(DeviceResponse::Info(info));
+        return Ok((DeviceResponse::Info(info), None));
     }
     if let Some(power) = display_power {
-        return Ok(DeviceResponse::DisplayPower(power));
+        return Ok((DeviceResponse::DisplayPower(power), None));
     }
 
-    Ok(DeviceResponse::Ack(DeviceAck { version, ok }))
+    Ok((DeviceResponse::Ack(DeviceAck { version, ok }), ack_source))
 }
 
 /// Parsed acknowledgment from device response (`RspPackagePb`).
@@ -1013,6 +1053,44 @@ mod tests {
         let mut after_ok = FIXTURE_RSP_OK[FRAME_HEADER_LEN..].to_vec();
         after_ok.extend_from_slice(&[0xfa, 0x07, 0x50]);
         assert_eq!(parse_device_response_payload(&after_ok), Err(ProtocolError::InvalidResponse));
+    }
+
+    #[test]
+    fn r2_04_file_status_rejects_non_varint_field_1_and_allows_unknown_fixed_fields() {
+        for tag_bytes in [[0x82u8, 0x32], [0x8a, 0x32], [0x92, 0x32]] {
+            // Empty body = proto3 default status 0 (OK).
+            let empty = [tag_bytes[0], tag_bytes[1], 0x00];
+            let (rsp, src) = parse_device_response_with_source(&empty).unwrap();
+            assert_eq!(rsp, DeviceResponse::Ack(DeviceAck { version: 0, ok: true }));
+            assert!(matches!(src, Some(AckSource::FileBegin | AckSource::FileData | AckSource::FileEnd)));
+
+            // Explicit varint 0 = OK; varint 3 = CRCFail.
+            let ok_varint = [tag_bytes[0], tag_bytes[1], 0x02, 0x08, 0x00];
+            assert_eq!(
+                parse_device_response_payload(&ok_varint),
+                Ok(DeviceResponse::Ack(DeviceAck { version: 0, ok: true }))
+            );
+            let err_varint = [tag_bytes[0], tag_bytes[1], 0x02, 0x08, 0x03];
+            assert_eq!(
+                parse_device_response_payload(&err_varint),
+                Ok(DeviceResponse::Error { code: "CRCFail".into(), why: "".into() })
+            );
+
+            // Wire type 5 (fixed32), wire type 1 (fixed64), wire type 2 (bytes) on field 1 must fail.
+            let bad_fixed32 = [tag_bytes[0], tag_bytes[1], 5, 0x0d, 3, 0, 0, 0];
+            assert_eq!(parse_device_response_payload(&bad_fixed32), Err(ProtocolError::InvalidResponse));
+            let bad_fixed64 = [tag_bytes[0], tag_bytes[1], 9, 0x09, 3, 0, 0, 0, 0, 0, 0, 0];
+            assert_eq!(parse_device_response_payload(&bad_fixed64), Err(ProtocolError::InvalidResponse));
+            let bad_len = [tag_bytes[0], tag_bytes[1], 3, 0x0a, 1, 0x03];
+            assert_eq!(parse_device_response_payload(&bad_len), Err(ProtocolError::InvalidResponse));
+
+            // Unknown fixed32 extension (field 9, wire 5) alongside omitted status 0 stays valid.
+            let unknown_ext = [tag_bytes[0], tag_bytes[1], 5, (9 << 3) | 5, 1, 2, 3, 4];
+            assert_eq!(
+                parse_device_response_payload(&unknown_ext),
+                Ok(DeviceResponse::Ack(DeviceAck { version: 0, ok: true }))
+            );
+        }
     }
 
     #[test]
