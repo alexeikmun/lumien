@@ -13,8 +13,8 @@ use crate::cpu_temperature;
 use lumien_device::{enumerate_devices, DisplaySession};
 use lumien_protocol::{
     encode_batch_label_update_frame, encode_clear_run_config_frame, encode_run_config_frame,
-    parse_ack_payload, GroupLabelUpdate, Label, LabelBackground, LabelGroup, LabelTextUpdate,
-    TextAlign, CANVAS_HEIGHT, CANVAS_WIDTH,
+    parse_ack_payload, parse_device_response_payload, DeviceResponse, GroupLabelUpdate, Label,
+    LabelBackground, LabelGroup, LabelTextUpdate, TextAlign, CANVAS_HEIGHT, CANVAS_WIDTH,
 };
 use lumien_telemetry::{drive_letter, format_metric, is_network, mounted_drives, DiskSampler, NetworkRates, NetworkSampler};
 use serde::{Deserialize, Serialize};
@@ -480,16 +480,7 @@ fn invalidate_usb_channel_cache() {
     }
 }
 
-pub fn ensure_usb_channel_available() -> Result<(), String> {
-    if let Ok(guard) = LAST_USB_CHANNEL_OK.lock() {
-        if guard.is_some_and(|at| at.elapsed() < USB_PREFLIGHT_CACHE_TTL) {
-            return Ok(());
-        }
-    }
-    ensure_usb_channel_available_fresh()
-}
-
-fn ensure_usb_channel_available_fresh() -> Result<(), String> {
+pub fn list_blocking_usb_processes() -> Result<Vec<(String, u32)>, String> {
     const TH32CS_SNAPPROCESS: u32 = 2;
     const ERROR_NO_MORE_FILES: u32 = 18;
     let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
@@ -500,6 +491,7 @@ fn ensure_usb_channel_available_fresh() -> Result<(), String> {
             std::io::Error::last_os_error()
         ));
     }
+    let own_pid = std::process::id();
     let mut entry: ProcessEntry = unsafe { std::mem::zeroed() };
     entry.size = std::mem::size_of::<ProcessEntry>() as u32;
     let result = (|| {
@@ -509,6 +501,7 @@ fn ensure_usb_channel_available_fresh() -> Result<(), String> {
                 std::io::Error::last_os_error()
             ));
         }
+        let mut blockers = Vec::new();
         loop {
             let len = entry
                 .image
@@ -516,16 +509,12 @@ fn ensure_usb_channel_available_fresh() -> Result<(), String> {
                 .position(|c| *c == 0)
                 .unwrap_or(entry.image.len());
             let image = &entry.image[..len];
-            if blocks_usb(image, entry.pid, std::process::id()) {
-                let image = String::from_utf16_lossy(image);
-                return Err(format!(
-                    "Close {image} (PID {}) to avoid concurrent USB traffic",
-                    entry.pid
-                ));
+            if blocks_usb(image, entry.pid, own_pid) {
+                blockers.push((String::from_utf16_lossy(image), entry.pid));
             }
             if unsafe { Process32NextW(snapshot, &mut entry) } == 0 {
                 return if unsafe { GetLastError() } == ERROR_NO_MORE_FILES {
-                    Ok(())
+                    Ok(blockers)
                 } else {
                     Err(format!(
                         "Cannot check USB prerequisites: {}",
@@ -538,6 +527,32 @@ fn ensure_usb_channel_available_fresh() -> Result<(), String> {
     unsafe {
         CloseHandle(snapshot);
     }
+    result
+}
+
+fn evaluate_usb_blockers(blockers: Result<Vec<(String, u32)>, String>) -> Result<(), String> {
+    match blockers? {
+        list if list.is_empty() => Ok(()),
+        list => {
+            let (image, pid) = &list[0];
+            Err(format!(
+                "Close {image} (PID {pid}) to avoid concurrent USB traffic"
+            ))
+        }
+    }
+}
+
+pub fn ensure_usb_channel_available() -> Result<(), String> {
+    if let Ok(guard) = LAST_USB_CHANNEL_OK.lock() {
+        if guard.is_some_and(|at| at.elapsed() < USB_PREFLIGHT_CACHE_TTL) {
+            return Ok(());
+        }
+    }
+    ensure_usb_channel_available_fresh()
+}
+
+pub fn ensure_usb_channel_available_fresh() -> Result<(), String> {
+    let result = evaluate_usb_blockers(list_blocking_usb_processes());
     if let Ok(mut guard) = LAST_USB_CHANNEL_OK.lock() {
         *guard = result.is_ok().then(Instant::now);
     }
@@ -859,10 +874,14 @@ fn restore_video_background(
     config: &Path,
     dev: &mut DisplaySession,
     filename: &str,
-) -> Result<(), String> {
-    let path = video_gallery::resolve_filename(&config.join("youtube"), filename)?;
-    let (filename, size, data) = youtube::open_prepared(&path)?;
-    youtube::play_prepared(dev, filename, size, data, false)
+) -> Result<(), BackgroundError> {
+    let path = video_gallery::resolve_filename(&config.join("youtube"), filename)
+        .map_err(BackgroundError::Local)?;
+    let (filename, size, data) = youtube::open_prepared(&path).map_err(BackgroundError::Local)?;
+    youtube::play_prepared_typed(dev, filename, size, data, false).map_err(|e| match e {
+        youtube::PlayError::Rejected(msg) => BackgroundError::Rejected(msg),
+        youtube::PlayError::Uncertain(msg) => BackgroundError::Uncertain(msg),
+    })
 }
 
 fn change_background(
@@ -877,7 +896,7 @@ fn change_background(
     let (mut dev, previous) = pause_worker(&mut worker)?;
     let mut activated = false;
     let result = (|| {
-        if let Err(error) = ensure_usb_channel_available() {
+        if let Err(error) = ensure_usb_channel_available_fresh() {
             dev = None;
             return Err(error);
         }
@@ -932,7 +951,22 @@ fn change_background(
     result
 }
 
-fn activate_media(dev: &mut DisplaySession, file_name: &str) -> Result<(), String> {
+#[derive(Debug, PartialEq, Eq)]
+enum BackgroundError {
+    Local(String),
+    Rejected(String),
+    Uncertain(String),
+}
+
+impl BackgroundError {
+    fn into_string(self) -> String {
+        match self {
+            Self::Local(s) | Self::Rejected(s) | Self::Uncertain(s) => s,
+        }
+    }
+}
+
+fn activate_media_typed(dev: &mut DisplaySession, file_name: &str) -> Result<(), BackgroundError> {
     let frame = lumien_protocol::encode_work_config_frame(file_name);
     let t0 = std::time::Instant::now();
     dev.write_frame(&frame, Duration::from_millis(2000))
@@ -941,14 +975,14 @@ fn activate_media(dev: &mut DisplaySession, file_name: &str) -> Result<(), Strin
                 "ERROR",
                 &format!("Bulk OUT work_config frame failed: {:?}", e)
             );
-            format!("Write failed: {:?}", e)
+            BackgroundError::Uncertain(format!("Write failed: {:?}", e))
         })?;
     let payload = dev.read_frame(Duration::from_millis(2000)).map_err(|e| {
         log_usb!(
             "ERROR",
             &format!("Bulk IN WorkConfig ACK failed: {:?}", e)
         );
-        format!("Read failed: {:?}", e)
+        BackgroundError::Uncertain(format!("Read failed: {:?}", e))
     })?;
     log_usb!(
         "READ",
@@ -959,12 +993,27 @@ fn activate_media(dev: &mut DisplaySession, file_name: &str) -> Result<(), Strin
             hex_preview(&payload[..std::cmp::min(16, payload.len())])
         )
     );
-    let ack = parse_ack_payload(&payload).map_err(|e| format!("Invalid ACK: {:?}", e))?;
-    if !ack.ok {
-        log_usb!("WARN", "Device rejected work config command.");
-        return Err("Device rejected work config command.".to_string());
+    match parse_device_response_payload(&payload) {
+        Ok(DeviceResponse::Ack(ack)) if ack.ok => Ok(()),
+        Ok(DeviceResponse::Error { code, why }) => {
+            log_usb!("WARN", &format!("Device rejected work config command: {code} {why}"));
+            Err(BackgroundError::Rejected(
+                format!("Device rejected work config command ({code} {why})").trim().to_string(),
+            ))
+        }
+        Ok(DeviceResponse::Ack(_)) => {
+            log_usb!("WARN", "Device rejected work config command.");
+            Err(BackgroundError::Rejected("Device rejected work config command.".to_string()))
+        }
+        Ok(other) => Err(BackgroundError::Uncertain(format!(
+            "Unexpected work config reply: {other:?}"
+        ))),
+        Err(e) => Err(BackgroundError::Uncertain(format!("Invalid ACK: {:?}", e))),
     }
-    Ok(())
+}
+
+fn activate_media(dev: &mut DisplaySession, file_name: &str) -> Result<(), String> {
+    activate_media_typed(dev, file_name).map_err(BackgroundError::into_string)
 }
 
 fn open_session(command: &str) -> Result<LiveDisplay, String> {
@@ -993,6 +1042,7 @@ pub fn set_display_background(
     if video_gallery::is_video_filename(file_name) {
         change_background(config_dir, file_name, reuse, |dev| {
             restore_video_background(config_dir, dev, file_name)
+                .map_err(BackgroundError::into_string)
         })?;
         return Ok("Video playing as background.".into());
     }
@@ -1279,17 +1329,50 @@ pub fn apply_scene(config_dir: Option<PathBuf>, scene_json: &str) -> Result<Stri
     Ok(message)
 }
 
+#[derive(Debug, PartialEq, Eq)]
 enum Transfer {
     Failed(String),
     Rejected(String),
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum RestoreError {
+    Failed(String),
+    Rejected(String),
+}
+
 fn send_layout(dev: &mut Option<LiveDisplay>, frame: &[u8]) -> Result<(), Transfer> {
-    ensure_usb_channel_available().map_err(Transfer::Rejected)?;
+    ensure_usb_channel_available_fresh().map_err(Transfer::Rejected)?;
     if dev.is_none() {
         *dev = Some(open_session("layout").map_err(Transfer::Failed)?);
     }
     send_run_config(&mut dev.as_mut().unwrap().usb, frame)
+}
+
+fn classify_layout_response(payload: &[u8]) -> Result<(), Transfer> {
+    match parse_device_response_payload(payload) {
+        Ok(DeviceResponse::Ack(ack)) if ack.ok => Ok(()),
+        Ok(DeviceResponse::Error { code, why }) => {
+            let detail = match (code.is_empty(), why.is_empty()) {
+                (false, false) => format!("{code}: {why}"),
+                (false, true) => code,
+                (true, false) => why,
+                (true, true) => "unspecified error".into(),
+            };
+            log_usb!("WARN", &format!("Device rejected layout frame: {detail}"));
+            Err(Transfer::Rejected(format!(
+                "Device rejected layout frame ({detail})."
+            )))
+        }
+        Ok(DeviceResponse::Ack(_)) => {
+            log_usb!("WARN", "Device rejected layout frame.");
+            Err(Transfer::Rejected("Device rejected layout frame.".to_string()))
+        }
+        Ok(other) => Err(Transfer::Failed(format!(
+            "Unexpected layout response: {other:?}"
+        ))),
+        Err(e) => Err(Transfer::Failed(format!("Invalid response frame: {:?}", e))),
+    }
 }
 
 fn send_run_config(dev: &mut DisplaySession, frame: &[u8]) -> Result<(), Transfer> {
@@ -1315,13 +1398,7 @@ fn send_run_config(dev: &mut DisplaySession, frame: &[u8]) -> Result<(), Transfe
             hex_preview(&payload[..std::cmp::min(16, payload.len())])
         )
     );
-    let ack = parse_ack_payload(&payload)
-        .map_err(|e| Transfer::Failed(format!("Invalid response frame: {:?}", e)))?;
-    if !ack.ok {
-        log_usb!("WARN", "Device rejected layout frame.");
-        return Err(Transfer::Rejected("Device rejected layout frame.".to_string()));
-    }
-    Ok(())
+    classify_layout_response(&payload)
 }
 
 #[derive(Clone)]
@@ -1332,33 +1409,126 @@ struct Restore {
     recover_content: bool,
 }
 
-fn restore_display(dev: &mut LiveDisplay, restore: &Restore) -> Result<(), String> {
-    ensure_usb_channel_available()?;
-    dev.background = None;
-    if let Some(config) = restore.config_dir.as_deref() {
-        let media = presets::load_active_preset(config);
-        if layout_files::is_valid_media_name(&media) {
-            let background = if video_gallery::is_video_filename(&media) {
-                restore_video_background(config, &mut dev.usb, &media)
-            } else {
-                activate_media(&mut dev.usb, &media)
-            };
-            match background {
-                Ok(()) => dev.background = Some(media),
-                Err(e) => log_usb!(
+fn restore_display_with<C>(
+    ctx: &mut C,
+    media: Option<&str>,
+    has_layout: bool,
+    mut restore_bg: impl FnMut(&mut C, &str) -> Result<(), BackgroundError>,
+    mut restore_layout: impl FnMut(&mut C) -> Result<(), Transfer>,
+) -> Result<Option<String>, RestoreError> {
+    let mut restored_bg = None;
+    let mut bg_rejected = None;
+    if let Some(media) = media {
+        match restore_bg(ctx, media) {
+            Ok(()) => restored_bg = Some(media.to_string()),
+            Err(BackgroundError::Local(e)) => log_usb!(
+                "WARN",
+                &format!("Restore: local background {media} unavailable: {e}")
+            ),
+            Err(BackgroundError::Rejected(e)) => {
+                log_usb!(
                     "WARN",
-                    &format!("Restore: background {media} not re-activated: {e}")
-                ),
+                    &format!("Restore: background {media} rejected by display: {e}")
+                );
+                bg_rejected = Some(e);
             }
+            // LUM-008: Never reuse a session for RunConfig after uncertain media I/O.
+            Err(BackgroundError::Uncertain(e)) => return Err(RestoreError::Failed(e)),
         }
     }
-    if restore.frame.is_empty() {
-        return Ok(());
+    if !has_layout {
+        if let Some(e) = bg_rejected {
+            return Err(RestoreError::Rejected(e));
+        }
+        return Ok(restored_bg);
     }
-    ensure_usb_channel_available()?;
-    match send_run_config(&mut dev.usb, &restore.frame) {
-        Ok(()) => Ok(()),
-        Err(Transfer::Failed(e) | Transfer::Rejected(e)) => Err(e),
+    match restore_layout(ctx) {
+        Ok(()) => Ok(restored_bg),
+        Err(Transfer::Failed(e)) => Err(RestoreError::Failed(e)),
+        Err(Transfer::Rejected(e)) => Err(RestoreError::Rejected(e)),
+    }
+}
+
+fn restore_display(dev: &mut LiveDisplay, restore: &Restore) -> Result<(), RestoreError> {
+    ensure_usb_channel_available_fresh().map_err(RestoreError::Failed)?;
+    dev.background = None;
+    let media = restore
+        .config_dir
+        .as_deref()
+        .map(presets::load_active_preset)
+        .filter(|m| layout_files::is_valid_media_name(m));
+    let config_dir = restore.config_dir.as_deref();
+    let restored_bg = restore_display_with(
+        &mut dev.usb,
+        media.as_deref(),
+        !restore.frame.is_empty(),
+        |usb, media_name| {
+            if video_gallery::is_video_filename(media_name) {
+                let config = config_dir.expect("media comes from config_dir");
+                restore_video_background(config, usb, media_name)
+            } else {
+                activate_media_typed(usb, media_name)
+            }
+        },
+        |usb| {
+            ensure_usb_channel_available_fresh().map_err(Transfer::Failed)?;
+            send_run_config(usb, &restore.frame)
+        },
+    )?;
+    dev.background = restored_bg;
+    Ok(())
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum SyncAction {
+    Complete,
+    Reconcile,
+    Reconnect,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_sync_outcome(
+    result: Result<bool, RestoreError>,
+    on: bool,
+    recover_content: bool,
+    transitions: u64,
+    synced: &mut Option<bool>,
+    restore_on_wake: &mut bool,
+    attempted_off: &mut Option<u64>,
+    backoff: &mut Duration,
+) -> SyncAction {
+    match result {
+        Ok(true) => {
+            *synced = Some(on);
+            *backoff = Duration::from_secs(1);
+            SyncAction::Complete
+        }
+        Ok(false) => {
+            // LUM-005: Power transition superseded this operation; force reconciliation next loop.
+            *synced = None;
+            SyncAction::Reconcile
+        }
+        Err(RestoreError::Rejected(e)) => {
+            // LUM-007: Definitive rejection stops retrying until the layout changes.
+            log_usb!(
+                "WARN",
+                &format!("Display rejected restored content ({e}); stopping retries.")
+            );
+            *restore_on_wake = false;
+            *synced = Some(on);
+            *backoff = Duration::from_secs(1);
+            SyncAction::Complete
+        }
+        Err(RestoreError::Failed(e)) => {
+            log_usb!("WARN", &format!("Monitor power sync failed: {e}"));
+            *synced = None;
+            if !on {
+                *attempted_off = Some(transitions);
+            }
+            *restore_on_wake = recover_content;
+            *backoff = reconnect_backoff(*backoff);
+            SyncAction::Reconnect
+        }
     }
 }
 
@@ -1456,12 +1626,17 @@ fn run_sync_worker(
 
         if synced != Some(on) || (on && restore_on_wake) {
             let session = dev.as_mut().expect("display connected");
-            let result = restore
+            let result: Result<bool, RestoreError> = restore
                 .config_dir
                 .as_deref()
-                .map_or(Ok(true), |config| monitor_power::sync(&mut session.usb, config, on))
-                .and_then(|synced| {
-                    if !synced || stop.load(Ordering::SeqCst) || monitor_power::state() != state {
+                .map_or(Ok(true), |config| {
+                    monitor_power::sync(&mut session.usb, config, on).map_err(RestoreError::Failed)
+                })
+                .and_then(|power_synced| {
+                    if !power_synced
+                        || stop.load(Ordering::SeqCst)
+                        || monitor_power::state() != state
+                    {
                         return Ok(false);
                     }
                     if on && restore_on_wake {
@@ -1475,30 +1650,33 @@ fn run_sync_worker(
                     }
                     Ok(true)
                 });
-            match result {
-                Ok(true) => {}
-                Ok(false) => continue,
-                Err(e) => {
-                    log_usb!("WARN", &format!("Monitor power sync failed: {e}"));
+            match apply_sync_outcome(
+                result,
+                on,
+                restore.recover_content,
+                state.transitions,
+                &mut synced,
+                &mut restore_on_wake,
+                &mut attempted_off,
+                &mut backoff,
+            ) {
+                SyncAction::Reconcile => continue,
+                SyncAction::Reconnect => {
+                    invalidate_usb_channel_cache();
                     dev = None;
-                    if !on {
-                        attempted_off = Some(state.transitions);
+                    continue;
+                }
+                SyncAction::Complete => {
+                    failures = 0;
+                    if !restore.recover_content {
+                        dev = None;
+                        if !on {
+                            attempted_off = Some(state.transitions);
+                        }
                     }
-                    restore_on_wake = restore.recover_content;
-                    backoff = reconnect_backoff(backoff);
                     continue;
                 }
             }
-            synced = Some(on);
-            failures = 0;
-            backoff = Duration::from_secs(1);
-            if !restore.recover_content {
-                dev = None;
-                if !on {
-                    attempted_off = Some(state.transitions);
-                }
-            }
-            continue;
         }
 
         let telemetry = on && !restore.bindings.is_empty();
@@ -1524,6 +1702,20 @@ fn run_sync_worker(
             continue;
         };
 
+        if stop.load(Ordering::SeqCst) || monitor_power::state() != state {
+            continue;
+        }
+        // LUM-006: Re-verify USB channel ownership before every live telemetry OUT write.
+        if let Err(e) = ensure_usb_channel_available_fresh() {
+            log_usb!(
+                "WARN",
+                &format!("Telemetry paused ({e}); releasing USB session.")
+            );
+            dev = None;
+            restore_on_wake = restore.recover_content;
+            backoff = Duration::from_secs(1);
+            continue;
+        }
         if stop.load(Ordering::SeqCst) || monitor_power::state() != state {
             continue;
         }
@@ -1969,5 +2161,149 @@ mod sync_tests {
             .flat_map(u16::to_le_bytes)
             .collect();
         assert!(autostart_task_matches_exe(&decode_schtasks_xml(&utf16), current));
+    }
+
+    #[test]
+    fn lum_005_superseded_monitor_power_transition_invalidates_synced_state() {
+        // ON -> OFF superseded by rapid wake back ON must clear `synced` so next loop reconciles.
+        let mut synced = Some(true);
+        let mut restore_on_wake = false;
+        let mut attempted_off = None;
+        let mut backoff = Duration::from_secs(1);
+        let action = apply_sync_outcome(
+            Ok(false),
+            false,
+            true,
+            7,
+            &mut synced,
+            &mut restore_on_wake,
+            &mut attempted_off,
+            &mut backoff,
+        );
+        assert_eq!(action, SyncAction::Reconcile);
+        assert_eq!(synced, None);
+
+        // Reverse direction: OFF -> ON superseded by rapid sleep back OFF.
+        synced = Some(false);
+        let action = apply_sync_outcome(
+            Ok(false),
+            true,
+            true,
+            8,
+            &mut synced,
+            &mut restore_on_wake,
+            &mut attempted_off,
+            &mut backoff,
+        );
+        assert_eq!(action, SyncAction::Reconcile);
+        assert_eq!(synced, None);
+    }
+
+    #[test]
+    fn lum_007_firmware_error_classified_as_rejected_and_stops_recovery_retries() {
+        // Explicit DeviceResponse::Error { code: "5", why: "busy" }
+        let err_payload = b"\x0a\x02\x08\x01\x12\x08\x08\x05\x12\x04busy";
+        assert!(matches!(
+            classify_layout_response(err_payload),
+            Err(Transfer::Rejected(msg)) if msg.contains("5") && msg.contains("busy")
+        ));
+        // Negative ACK (header only, no ok)
+        assert!(matches!(
+            classify_layout_response(b"\x0a\x02\x08\x01"),
+            Err(Transfer::Rejected(_))
+        ));
+        // Valid OK ACK
+        assert_eq!(
+            classify_layout_response(b"\x0a\x02\x08\x01\x12\x00\xc2\x25\x04\x0a\x02ok"),
+            Ok(())
+        );
+        // Unrelated response type (DisplayPower) -> Failed (retryable)
+        let power_payload = b"\x0a\x02\x08\x01\x12\x00\xc2\x1f\x04\x2a\x02\x10\x19";
+        assert!(matches!(
+            classify_layout_response(power_payload),
+            Err(Transfer::Failed(_))
+        ));
+
+        // Recovery stops retrying on definitive rejection without dropping session.
+        let mut synced = None;
+        let mut restore_on_wake = true;
+        let mut attempted_off = None;
+        let mut backoff = Duration::from_secs(4);
+        let action = apply_sync_outcome(
+            Err(RestoreError::Rejected("bad layout".into())),
+            true,
+            true,
+            1,
+            &mut synced,
+            &mut restore_on_wake,
+            &mut attempted_off,
+            &mut backoff,
+        );
+        assert_eq!(action, SyncAction::Complete);
+        assert!(!restore_on_wake);
+        assert_eq!(synced, Some(true));
+        assert_eq!(backoff, Duration::from_secs(1));
+    }
+
+    #[test]
+    fn lum_008_uncertain_media_io_aborts_before_layout_and_local_missing_allows_overlay() {
+        // Uncertain media timeout must abort before sending RunConfig on the same session.
+        let mut layout_sent = false;
+        let res = restore_display_with(
+            &mut layout_sent,
+            Some("clip.mp4.h264_2240x1080"),
+            true,
+            |_, _| Err(BackgroundError::Uncertain("Read failed: Timeout".into())),
+            |sent| {
+                *sent = true;
+                Ok(())
+            },
+        );
+        assert!(!layout_sent, "must not send RunConfig on contaminated session");
+        assert!(matches!(res, Err(RestoreError::Failed(_))));
+
+        // Missing local file still permits best-effort overlay restore.
+        let mut layout_sent = false;
+        let res = restore_display_with(
+            &mut layout_sent,
+            Some("missing.mp4.h264_2240x1080"),
+            true,
+            |_, _| Err(BackgroundError::Local("file not found".into())),
+            |sent| {
+                *sent = true;
+                Ok(())
+            },
+        );
+        assert!(layout_sent);
+        assert_eq!(res, Ok(None));
+
+        // Media-only layout with uncertain I/O fails so worker reconnects and retries.
+        let mut dummy = ();
+        let res = restore_display_with(
+            &mut dummy,
+            Some("clip.mp4.h264_2240x1080"),
+            false,
+            |_, _| Err(BackgroundError::Uncertain("timeout".into())),
+            |_| Ok(()),
+        );
+        assert!(matches!(res, Err(RestoreError::Failed(_))));
+
+        // Media-only layout with definitive rejection returns Rejected (no infinite retry).
+        let res = restore_display_with(
+            &mut dummy,
+            Some("clip.mp4.h264_2240x1080"),
+            false,
+            |_, _| Err(BackgroundError::Rejected("unsupported".into())),
+            |_| Ok(()),
+        );
+        assert!(matches!(res, Err(RestoreError::Rejected(_))));
+    }
+
+    #[test]
+    fn lum_009_preflight_evaluator_fails_closed_on_inventory_error_or_competing_process() {
+        assert!(evaluate_usb_blockers(Ok(vec![])).is_ok());
+        assert!(evaluate_usb_blockers(Ok(vec![("Screen.exe".into(), 999)])).is_err());
+        assert!(evaluate_usb_blockers(Ok(vec![("lumien-cli.exe".into(), 1000)])).is_err());
+        assert!(evaluate_usb_blockers(Err("snapshot failed".into())).is_err());
     }
 }

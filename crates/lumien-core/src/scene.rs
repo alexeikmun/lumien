@@ -548,9 +548,96 @@ pub fn format_sensor_unit(binding: &str) -> &'static str {
     format_metric(binding, None).1
 }
 
+pub const MAX_SCENE_BYTES: usize = 15_000_000;
+
+struct CountingWriter {
+    written: usize,
+    limit: usize,
+}
+
+impl std::io::Write for CountingWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.written = self.written.saturating_add(buf.len());
+        if self.written > self.limit {
+            return Err(std::io::Error::other("exceeds limit"));
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Checks whether pretty-printed JSON fits within `MAX_SCENE_BYTES` without allocating the output.
+pub fn check_scene_byte_limit(scene: &Scene) -> Result<usize, String> {
+    check_scene_byte_limit_with(scene, MAX_SCENE_BYTES)
+}
+
+pub fn check_scene_byte_limit_with(scene: &Scene, limit: usize) -> Result<usize, String> {
+    let mut counter = CountingWriter { written: 0, limit };
+    serde_json::to_writer_pretty(&mut counter, scene).map_err(|_| {
+        format!(
+            "Layout exceeds {} MB save limit",
+            MAX_SCENE_BYTES / 1_000_000
+        )
+    })?;
+    Ok(counter.written)
+}
+
+/// Fast structural heap-byte estimate for undo/redo memory budgeting without serializing.
+pub fn estimated_scene_bytes(scene: &Scene) -> usize {
+    fn value_bytes(v: &Value) -> usize {
+        match v {
+            Value::Null | Value::Bool(_) | Value::Number(_) => 16,
+            Value::String(s) => s.len() + 24,
+            Value::Array(arr) => 24 + arr.iter().map(value_bytes).sum::<usize>(),
+            Value::Object(map) => {
+                24 + map
+                    .iter()
+                    .map(|(k, v)| k.len() + 24 + value_bytes(v))
+                    .sum::<usize>()
+            }
+        }
+    }
+    let base = std::mem::size_of::<Scene>()
+        + scene.name.len()
+        + scene.bg_type.len()
+        + scene.bg_color.len()
+        + scene.bg_file.as_ref().map_or(0, String::len)
+        + scene
+            .extra
+            .iter()
+            .map(|(k, v)| k.len() + 24 + value_bytes(v))
+            .sum::<usize>();
+    let widgets: usize = scene
+        .widgets
+        .iter()
+        .map(|w| {
+            std::mem::size_of::<Widget>()
+                + w.id.len()
+                + w.name.len()
+                + w.text.len()
+                + w.color.len()
+                + w.background.len()
+                + w.binding.len()
+                + w.image.len()
+                + w.font_family.len()
+                + w.drive.as_ref().map_or(0, String::len)
+                + w.bar_color.as_ref().map_or(0, String::len)
+                + w.track_color.as_ref().map_or(0, String::len)
+                + w.extra
+                    .iter()
+                    .map(|(k, v)| k.len() + 24 + value_bytes(v))
+                    .sum::<usize>()
+        })
+        .sum();
+    base + widgets
+}
+
 /// Validates and parses Scene v2 JSON.
 pub fn parse_scene(text: &str) -> Result<Scene, String> {
-    if text.len() > 15_000_000 {
+    if text.len() > MAX_SCENE_BYTES {
         return Err("Layout exceeds 15 MB".into());
     }
     let clean = text.trim_start_matches('\u{feff}');
@@ -929,5 +1016,29 @@ mod tests {
         let parsed = parse_scene(&val.to_string()).unwrap();
         assert_eq!(parsed.bg_type, "preset");
         assert_eq!(parsed.bg_color, "#000000");
+    }
+
+    #[test]
+    fn lum_011_byte_limit_short_circuits_and_matches_pretty_size() {
+        let mut scene = empty_scene();
+        let mut w = create_widget(WidgetKind::Text, 100, 100);
+        w.extra
+            .insert("blob".into(), Value::String("x".repeat(1_000_000)));
+        scene.widgets.push(w);
+
+        let exact = serde_json::to_string_pretty(&scene).unwrap().len();
+        assert_eq!(check_scene_byte_limit(&scene).unwrap(), exact);
+        assert!(check_scene_byte_limit_with(&scene, exact).is_ok());
+        assert!(check_scene_byte_limit_with(&scene, exact - 1).is_err());
+
+        // 16 copies of a 1 MB extension exceed MAX_SCENE_BYTES (15 MB) despite < 100 widgets.
+        let base = scene.widgets[0].clone();
+        for i in 1..16 {
+            let mut copy = base.clone();
+            copy.id = format!("copy-{i}");
+            scene.widgets.push(copy);
+        }
+        assert!(check_scene_byte_limit(&scene).is_err());
+        assert!(estimated_scene_bytes(&scene) >= 16_000_000);
     }
 }

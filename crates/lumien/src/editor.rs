@@ -3,7 +3,7 @@
 use crate::assets::ThumbnailCache;
 use crate::canvas::{render_stage, CanvasGesture, StageProps};
 use crate::preview::TelemetrySnapshot;
-use crate::tray::is_hwnd_active;
+use crate::tray::{is_hwnd_active, show_hwnd};
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
 use gpui_kit::component::color_picker::{ColorPicker, ColorPickerEvent, ColorPickerState};
@@ -33,11 +33,12 @@ use lumien_core::monitor_power;
 use lumien_core::prefs::{load_prefs, save_prefs, BgSubtab, NativePrefs};
 use lumien_core::presets::PresetItem;
 use lumien_core::scene::{
-    clamp_geometry, create_widget, empty_scene, format_sensor_unit, is_library_video,
-    is_single_weight_font, is_valid_hex_color, metric_max, new_uuid_v4, normalize_hex,
-    parse_hex_color, parse_scene, sample_scene, sensor_key_for_binding, with_background_file,
-    Scene, Widget, WidgetKind, CANVAS_HEIGHT, CANVAS_WIDTH, DISK_DEFAULT_BAR_COLOR,
-    DISK_DEFAULT_DRIVE, DISK_DEFAULT_TRACK_COLOR, FONT_FAMILIES, SENSORS, SOLID_SWATCHES,
+    check_scene_byte_limit, clamp_geometry, create_widget, empty_scene, format_sensor_unit,
+    is_library_video, is_single_weight_font, is_valid_hex_color, metric_max, new_uuid_v4,
+    normalize_hex, parse_hex_color, parse_scene, sample_scene, sensor_key_for_binding,
+    with_background_file, Scene, Widget, WidgetKind, CANVAS_HEIGHT, CANVAS_WIDTH,
+    DISK_DEFAULT_BAR_COLOR, DISK_DEFAULT_DRIVE, DISK_DEFAULT_TRACK_COLOR, FONT_FAMILIES, SENSORS,
+    SOLID_SWATCHES,
 };
 use lumien_core::video_gallery::Video;
 use lumien_core::worker::{self, Sensor};
@@ -128,12 +129,14 @@ pub struct EditorConfig {
     pub config_dir: PathBuf,
     pub enable_hardware: bool,
     pub hwnd: Option<isize>,
+    pub on_quit_confirmed: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 #[derive(Clone)]
 enum PendingDocAction {
     New,
     Open { scene: Box<Scene>, path: String },
+    Quit,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -260,6 +263,7 @@ pub struct EditorView {
 
     busy: bool,
     file_busy: bool,
+    pending_quit_after_save: bool,
     youtube_busy: bool,
     starting: bool,
     status: String,
@@ -646,6 +650,7 @@ impl EditorView {
             brightness_busy: false,
             busy: false,
             file_busy: false,
+            pending_quit_after_save: false,
             youtube_busy: false,
             starting: enable_hw,
             status: "Ready".into(),
@@ -1699,6 +1704,12 @@ impl EditorView {
         let mut next = (*self.history.scene).clone();
         next.widgets.extend(copies);
         let moved = move_widgets(&next, &new_ids, 20, 20);
+        // LUM-011: Reject edits that would push serialized scene JSON past the 15 MB save ceiling.
+        if let Err(err) = check_scene_byte_limit(&moved) {
+            self.status = err;
+            cx.notify();
+            return;
+        }
         self.selected = new_ids;
         self.commit_scene(moved, window, cx);
     }
@@ -1949,6 +1960,32 @@ impl EditorView {
         });
     }
 
+    /// Routes tray quit through dirty-document protection and waits for any in-flight save (LUM-003).
+    pub fn request_quit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.flush_pending_color_commit();
+        if self.file_busy {
+            self.pending_quit_after_save = true;
+            self.status = "Waiting for save to finish before quitting…".into();
+            cx.notify();
+            return;
+        }
+        if self.is_dirty() {
+            if let Some(hwnd) = self.config.hwnd {
+                show_hwnd(hwnd);
+            }
+            self.open_unsaved_dialog(PendingDocAction::Quit, window, cx);
+        } else {
+            self.confirm_quit();
+        }
+    }
+
+    fn confirm_quit(&mut self) {
+        self.pending_quit_after_save = false;
+        if let Some(cb) = &self.config.on_quit_confirmed {
+            cb();
+        }
+    }
+
     fn apply_pending_doc_action(
         &mut self,
         pending: PendingDocAction,
@@ -1959,6 +1996,55 @@ impl EditorView {
             PendingDocAction::New => self.replace_document(empty_scene(), None, true, window, cx),
             PendingDocAction::Open { scene, path } => {
                 self.replace_document(*scene, Some(PathBuf::from(path)), true, window, cx)
+            }
+            PendingDocAction::Quit => self.confirm_quit(),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn complete_after_save(
+        &mut self,
+        submitted: &Arc<Scene>,
+        snapshot: Scene,
+        saved_path: String,
+        layouts: Option<Vec<LayoutOption>>,
+        remember_err: Option<String>,
+        after: Option<PendingDocAction>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.flush_pending_color_commit();
+        let edited_during_save = !Arc::ptr_eq(submitted, &self.history.scene)
+            && **submitted != *self.history.scene;
+        self.file_path = Some(PathBuf::from(&saved_path));
+        self.saved_scene = Some(if !edited_during_save {
+            Arc::clone(&self.history.scene)
+        } else {
+            Arc::new(snapshot)
+        });
+        if let Some(list) = layouts {
+            self.layouts = list;
+        }
+        self.sync_layout_select(window, cx);
+        self.status = match remember_err {
+            Some(e) => format!(
+                "Layout saved, but could not remember it for startup: {e}"
+            ),
+            None => format!("Saved to {saved_path}"),
+        };
+        let deferred_quit = std::mem::take(&mut self.pending_quit_after_save);
+        let next_action = after.or_else(|| deferred_quit.then_some(PendingDocAction::Quit));
+        if let Some(pending) = next_action {
+            // LUM-002: Never discard edits made while the save was in flight.
+            if edited_during_save || self.is_dirty() {
+                if matches!(pending, PendingDocAction::Quit) {
+                    if let Some(hwnd) = self.config.hwnd {
+                        show_hwnd(hwnd);
+                    }
+                }
+                self.open_unsaved_dialog(pending, window, cx);
+            } else {
+                self.apply_pending_doc_action(pending, window, cx);
             }
         }
     }
@@ -1974,7 +2060,8 @@ impl EditorView {
             return;
         }
         self.flush_pending_color_commit();
-        let snapshot_str = match serde_json::to_string(&*self.history.scene) {
+        let submitted = Arc::clone(&self.history.scene);
+        let snapshot_str = match serde_json::to_string(&*submitted) {
             Ok(s) => s,
             Err(e) => {
                 self.status = e.to_string();
@@ -2000,7 +2087,7 @@ impl EditorView {
         };
         let existing_path = (!save_as).then(|| self.file_path.clone()).flatten();
         if let Some(target) = existing_path {
-            self.finish_save(target, true, content, snapshot, after, window, cx);
+            self.finish_save(target, true, content, submitted, snapshot, after, window, cx);
             return;
         }
         self.file_busy = true;
@@ -2031,6 +2118,7 @@ impl EditorView {
                     view.update(cx, |this, cx| {
                         this.file_busy = false;
                         let Some(chosen_path) = chosen else {
+                            this.pending_quit_after_save = false;
                             this.status = "Save cancelled".into();
                             cx.notify();
                             return;
@@ -2040,6 +2128,7 @@ impl EditorView {
                             this.confirm_save_overwrite(
                                 path,
                                 content.clone(),
+                                Arc::clone(&submitted),
                                 snapshot.clone(),
                                 after.clone(),
                                 window,
@@ -2047,7 +2136,16 @@ impl EditorView {
                             );
                             return;
                         }
-                        this.finish_save(path, false, content.clone(), snapshot.clone(), after.clone(), window, cx);
+                        this.finish_save(
+                            path,
+                            false,
+                            content.clone(),
+                            Arc::clone(&submitted),
+                            snapshot.clone(),
+                            after.clone(),
+                            window,
+                            cx,
+                        );
                     });
                 }
             });
@@ -2055,10 +2153,12 @@ impl EditorView {
         .detach();
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn confirm_save_overwrite(
         &mut self,
         target: PathBuf,
         content: String,
+        submitted: Arc<Scene>,
         snapshot: Scene,
         after: Option<PendingDocAction>,
         window: &mut Window,
@@ -2076,6 +2176,7 @@ impl EditorView {
             let entity_cancel = entity.clone();
             let target = target.clone();
             let content = content.clone();
+            let submitted = Arc::clone(&submitted);
             let snapshot = snapshot.clone();
             let after = after.clone();
             alert
@@ -2092,6 +2193,7 @@ impl EditorView {
                             target.clone(),
                             false,
                             content.clone(),
+                            Arc::clone(&submitted),
                             snapshot.clone(),
                             after.clone(),
                             window,
@@ -2102,6 +2204,7 @@ impl EditorView {
                 })
                 .on_cancel(move |_, _, cx| {
                     entity_cancel.update(cx, |this, cx| {
+                        this.pending_quit_after_save = false;
                         this.status = "Save cancelled".into();
                         cx.notify();
                     });
@@ -2116,6 +2219,7 @@ impl EditorView {
         target: PathBuf,
         overwrite: bool,
         content: String,
+        submitted: Arc<Scene>,
         snapshot: Scene,
         after: Option<PendingDocAction>,
         window: &mut Window,
@@ -2156,24 +2260,25 @@ impl EditorView {
                         this.file_busy = false;
                         match outcome {
                             Ok((saved_path, layouts, remember_err)) => {
-                                this.file_path = Some(PathBuf::from(&saved_path));
-                                this.saved_scene = Some(Arc::new(snapshot));
-                                if let Some(list) = layouts {
-                                    this.layouts = list;
-                                }
-                                this.sync_layout_select(window, cx);
-                                this.status = match remember_err {
-                                    Some(e) => format!(
-                                        "Layout saved, but could not remember it for startup: {e}"
-                                    ),
-                                    None => format!("Saved to {saved_path}"),
-                                };
-                                if let Some(pending) = after {
-                                    this.apply_pending_doc_action(pending, window, cx);
-                                }
+                                this.complete_after_save(
+                                    &submitted,
+                                    snapshot,
+                                    saved_path,
+                                    layouts,
+                                    remember_err,
+                                    after,
+                                    window,
+                                    cx,
+                                );
                             }
                             Err(e) => {
+                                let deferred_quit = std::mem::take(&mut this.pending_quit_after_save);
                                 this.status = e;
+                                if deferred_quit || matches!(after, Some(PendingDocAction::Quit)) {
+                                    if let Some(hwnd) = this.config.hwnd {
+                                        show_hwnd(hwnd);
+                                    }
+                                }
                             }
                         }
                         cx.notify();
@@ -4883,5 +4988,123 @@ mod tests {
             both_fail,
             Err("Background failed: bg err; widgets failed: usb err".into())
         );
+    }
+
+    #[gpui_kit::test]
+    fn lum_002_003_011_mid_save_edit_deferred_quit_and_duplicate_size_guard(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use gpui_kit::base::Root;
+        use gpui_kit::test::TestWindowExt;
+        use gpui_kit::{size, AnyWindowHandle, AppContext as _};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let config_dir = std::env::temp_dir().join(format!("lumien-editor-unit-{}", new_uuid_v4()));
+        std::fs::create_dir_all(&config_dir).unwrap();
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::assets::load_bundled_fonts(cx);
+            crate::theme::apply_lumien_theme(cx);
+            register_key_bindings(cx);
+        });
+
+        let quit_count = Arc::new(AtomicUsize::new(0));
+        let quit_cb = Arc::clone(&quit_count);
+        let cfg = config_dir.clone();
+        let mut content = None;
+        let win = cx.open_window(size(px(1280.), px(900.)), |window, cx: &mut Context<Root>| {
+            let view = cx.new(|cx| {
+                EditorView::new(
+                    EditorConfig {
+                        config_dir: cfg,
+                        enable_hardware: false,
+                        hwnd: None,
+                        on_quit_confirmed: Some(Arc::new(move || {
+                            quit_cb.fetch_add(1, Ordering::SeqCst);
+                        })),
+                    },
+                    window,
+                    cx,
+                )
+            });
+            content = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let editor = content.unwrap();
+        let window_handle: AnyWindowHandle = win.into();
+
+        cx.update_window(window_handle, |_, window, cx| {
+            window.render_frame(cx);
+
+            // LUM-002: Mid-save edit must NOT be discarded when Save -> New completes.
+            let submitted = Arc::clone(&editor.read(cx).history.scene);
+            let mut nudged = (*submitted).clone();
+            nudged.widgets[0].x += 15;
+            let expected_x = nudged.widgets[0].x;
+            editor.update(cx, |view, cx| {
+                view.commit_scene(nudged, window, cx);
+                view.complete_after_save(
+                    &submitted,
+                    (*submitted).clone(),
+                    config_dir.join("a.lumien.json").to_string_lossy().into_owned(),
+                    None,
+                    None,
+                    Some(PendingDocAction::New),
+                    window,
+                    cx,
+                );
+            });
+            window.render_frame(cx);
+            assert!(editor.read(cx).is_dirty());
+            assert_eq!(editor.read(cx).scene().widgets[0].x, expected_x);
+            assert!(window.try_find("unsaved-discard").is_some());
+            window.click("unsaved-cancel", cx);
+            window.render_frame(cx);
+            assert_eq!(editor.read(cx).scene().widgets[0].x, expected_x);
+
+            // LUM-003: Tray quit while a save is in flight defers until save finishes cleanly.
+            let clean_submitted = Arc::clone(&editor.read(cx).history.scene);
+            editor.update(cx, |view, cx| {
+                view.file_busy = true;
+                view.request_quit(window, cx);
+                assert_eq!(quit_count.load(Ordering::SeqCst), 0);
+                assert!(view.pending_quit_after_save);
+                view.file_busy = false;
+                view.complete_after_save(
+                    &clean_submitted,
+                    (*clean_submitted).clone(),
+                    config_dir.join("a.lumien.json").to_string_lossy().into_owned(),
+                    None,
+                    None,
+                    None,
+                    window,
+                    cx,
+                );
+            });
+            assert_eq!(quit_count.load(Ordering::SeqCst), 1);
+
+            // LUM-011: Duplicating a widget that would push scene JSON > 15 MB is rejected cleanly.
+            let mut huge = empty_scene();
+            let mut w = create_widget(WidgetKind::Text, 100, 100);
+            w.extra.insert(
+                "blob".into(),
+                serde_json::Value::String("z".repeat(9_000_000)),
+            );
+            let wid = w.id.clone();
+            huge.widgets.push(w);
+            editor.update(cx, |view, cx| {
+                view.replace_document(huge, None, false, window, cx);
+                view.selected.insert(wid.clone());
+                let past_before = view.history.past.len();
+                view.duplicate(window, cx);
+                assert_eq!(view.scene().widgets.len(), 1);
+                assert_eq!(view.history.past.len(), past_before);
+                assert!(view.selected.contains(&wid));
+                assert!(view.status.contains("15 MB"));
+            });
+        })
+        .unwrap();
+
+        let _ = std::fs::remove_dir_all(&config_dir);
     }
 }

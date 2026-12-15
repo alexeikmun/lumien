@@ -256,6 +256,55 @@ pub fn open_prepared(path: &Path) -> Result<(&str, u32, fs::File), String> {
     Ok((filename, metadata.len() as u32, data))
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum PlayError {
+    Rejected(String),
+    Uncertain(String),
+}
+
+pub(crate) fn play_prepared_typed(
+    dev: &mut lumien_device::DisplaySession,
+    filename: &str,
+    size: u32,
+    data: fs::File,
+    clear_overlay: bool,
+) -> Result<(), PlayError> {
+    dev.transmit_media(filename, size, data, Duration::from_secs(10))
+        .map_err(|e| match e {
+            lumien_device::DeviceError::Rejected(msg) => {
+                PlayError::Rejected(format!("Video upload: {msg}"))
+            }
+            other => PlayError::Uncertain(format!("Video upload: {other:?}")),
+        })?;
+    let clear = clear_overlay.then(lumien_protocol::encode_clear_run_config_frame);
+    for frame in clear
+        .into_iter()
+        .chain([lumien_protocol::encode_work_config_frame(filename)])
+    {
+        dev.write_frame(&frame, Duration::from_secs(5))
+            .map_err(|e| PlayError::Uncertain(format!("Playback write: {e:?}")))?;
+        let payload = dev
+            .read_frame(Duration::from_secs(5))
+            .map_err(|e| PlayError::Uncertain(format!("Playback response: {e:?}")))?;
+        match lumien_protocol::parse_device_response_payload(&payload) {
+            Ok(lumien_protocol::DeviceResponse::Ack(ack)) if ack.ok => {}
+            Ok(lumien_protocol::DeviceResponse::Error { code, why }) => {
+                return Err(PlayError::Rejected(
+                    format!("Display rejected video playback ({code} {why})").trim().to_string(),
+                ));
+            }
+            Ok(lumien_protocol::DeviceResponse::Ack(_)) => {
+                return Err(PlayError::Rejected("Display rejected video playback".into()));
+            }
+            Ok(other) => {
+                return Err(PlayError::Uncertain(format!("Unexpected playback reply: {other:?}")));
+            }
+            Err(e) => return Err(PlayError::Uncertain(format!("Playback ACK: {e:?}"))),
+        }
+    }
+    Ok(())
+}
+
 pub fn play_prepared(
     dev: &mut lumien_device::DisplaySession,
     filename: &str,
@@ -263,25 +312,9 @@ pub fn play_prepared(
     data: fs::File,
     clear_overlay: bool,
 ) -> Result<(), String> {
-    dev.transmit_media(filename, size, data, Duration::from_secs(10))
-        .map_err(|e| format!("Video upload: {e:?}"))?;
-    let clear = clear_overlay.then(lumien_protocol::encode_clear_run_config_frame);
-    for frame in clear
-        .into_iter()
-        .chain([lumien_protocol::encode_work_config_frame(filename)])
-    {
-        dev.write_frame(&frame, Duration::from_secs(5))
-            .map_err(|e| format!("Playback write: {e:?}"))?;
-        let payload = dev
-            .read_frame(Duration::from_secs(5))
-            .map_err(|e| format!("Playback response: {e:?}"))?;
-        let ack =
-            lumien_protocol::parse_ack_payload(&payload).map_err(|e| format!("Playback ACK: {e:?}"))?;
-        if !ack.ok {
-            return Err("Display rejected video playback".into());
-        }
-    }
-    Ok(())
+    play_prepared_typed(dev, filename, size, data, clear_overlay).map_err(|e| match e {
+        PlayError::Rejected(s) | PlayError::Uncertain(s) => s,
+    })
 }
 
 #[allow(dead_code)]

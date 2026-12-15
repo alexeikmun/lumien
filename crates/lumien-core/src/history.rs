@@ -1,35 +1,87 @@
 //! Undo/redo history reducer, multi-widget group clamping, telemetry projection, and startup gate.
 
-use crate::scene::{sensor_key_for_binding, Scene, WidgetKind};
+use crate::scene::{estimated_scene_bytes, sensor_key_for_binding, Scene, WidgetKind};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 const HISTORY_CAP: usize = 80;
+/// Cap retained undo/redo heap payload so large extension scenes cannot grow unboundedly (LUM-011).
+const HISTORY_MAX_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Clone, Debug)]
 pub struct History {
     pub scene: Arc<Scene>,
     pub past: Vec<Arc<Scene>>,
     pub future: Vec<Arc<Scene>>,
+    past_bytes: Vec<usize>,
+    future_bytes: Vec<usize>,
+    retained_bytes: usize,
+    max_bytes: usize,
 }
 
 impl History {
     pub fn new(scene: Scene) -> Self {
+        Self::with_byte_budget(scene, HISTORY_MAX_BYTES)
+    }
+
+    pub fn with_byte_budget(scene: Scene, max_bytes: usize) -> Self {
         Self {
             scene: Arc::new(scene),
             past: Vec::new(),
             future: Vec::new(),
+            past_bytes: Vec::new(),
+            future_bytes: Vec::new(),
+            retained_bytes: 0,
+            max_bytes,
         }
+    }
+
+    pub fn retained_bytes(&self) -> usize {
+        self.retained_bytes
     }
 
     pub fn replace(&mut self, scene: impl Into<Arc<Scene>>) {
         self.scene = scene.into();
         self.past.clear();
         self.future.clear();
+        self.past_bytes.clear();
+        self.future_bytes.clear();
+        self.retained_bytes = 0;
     }
 
     pub fn preview(&mut self, scene: impl Into<Arc<Scene>>) {
         self.scene = scene.into();
+    }
+
+    fn clear_future(&mut self) {
+        let freed: usize = self.future_bytes.drain(..).sum();
+        self.future.clear();
+        self.retained_bytes = self.retained_bytes.saturating_sub(freed);
+    }
+
+    fn evict_past_for(&mut self, incoming: usize, reserve_slot: bool) {
+        let cap = if reserve_slot {
+            HISTORY_CAP.saturating_sub(1)
+        } else {
+            HISTORY_CAP
+        };
+        while !self.past.is_empty()
+            && (self.past.len() > cap || self.retained_bytes.saturating_add(incoming) > self.max_bytes)
+        {
+            self.past.remove(0);
+            let evicted = self.past_bytes.remove(0);
+            self.retained_bytes = self.retained_bytes.saturating_sub(evicted);
+        }
+    }
+
+    fn evict_future_for(&mut self, incoming: usize) {
+        while !self.future.is_empty()
+            && self.retained_bytes.saturating_add(incoming) > self.max_bytes
+        {
+            self.future.pop();
+            let evicted = self.future_bytes.pop().unwrap_or(0);
+            self.retained_bytes = self.retained_bytes.saturating_sub(evicted);
+        }
     }
 
     pub fn commit(&mut self, scene: impl Into<Arc<Scene>>, before: Option<Arc<Scene>>) {
@@ -39,13 +91,20 @@ impl History {
             self.scene = scene;
             return;
         }
-        if self.past.len() >= HISTORY_CAP {
-            let drain = self.past.len() + 1 - HISTORY_CAP;
-            self.past.drain(0..drain);
+        self.clear_future();
+        let prev_bytes = estimated_scene_bytes(&prev);
+        if prev_bytes <= self.max_bytes {
+            self.evict_past_for(prev_bytes, true);
+            self.past.push(prev);
+            self.past_bytes.push(prev_bytes);
+            self.retained_bytes = self.retained_bytes.saturating_add(prev_bytes);
+        } else {
+            // Single snapshot exceeds entire history budget; clear older entries instead of ballooning.
+            self.past.clear();
+            self.past_bytes.clear();
+            self.retained_bytes = 0;
         }
-        self.past.push(prev);
         self.scene = scene;
-        self.future.clear();
     }
 
     pub fn set_video_background(&mut self, filename: String) {
@@ -59,8 +118,17 @@ impl History {
         let Some(prev) = self.past.pop() else {
             return false;
         };
+        let prev_bytes = self.past_bytes.pop().unwrap_or(0);
+        self.retained_bytes = self.retained_bytes.saturating_sub(prev_bytes);
         let current = std::mem::replace(&mut self.scene, prev);
-        self.future.insert(0, current);
+        let cur_bytes = estimated_scene_bytes(&current);
+        if cur_bytes <= self.max_bytes {
+            self.evict_future_for(cur_bytes);
+            self.evict_past_for(cur_bytes, false);
+            self.future.insert(0, current);
+            self.future_bytes.insert(0, cur_bytes);
+            self.retained_bytes = self.retained_bytes.saturating_add(cur_bytes);
+        }
         true
     }
 
@@ -69,8 +137,17 @@ impl History {
             return false;
         }
         let next = self.future.remove(0);
+        let next_bytes = self.future_bytes.remove(0);
+        self.retained_bytes = self.retained_bytes.saturating_sub(next_bytes);
         let current = std::mem::replace(&mut self.scene, next);
-        self.past.push(current);
+        let cur_bytes = estimated_scene_bytes(&current);
+        if cur_bytes <= self.max_bytes {
+            self.evict_past_for(cur_bytes, true);
+            self.evict_future_for(cur_bytes);
+            self.past.push(current);
+            self.past_bytes.push(cur_bytes);
+            self.retained_bytes = self.retained_bytes.saturating_add(cur_bytes);
+        }
         true
     }
 }
@@ -249,6 +326,41 @@ mod tests {
         h.replace(empty_scene());
         assert!(h.past.is_empty());
         assert!(h.future.is_empty());
+        assert_eq!(h.retained_bytes(), 0);
+    }
+
+    #[test]
+    fn lum_011_history_evicts_oldest_snapshots_to_respect_byte_budget() {
+        let mut scene = empty_scene();
+        let mut w = create_widget(WidgetKind::Text, 0, 0);
+        w.extra
+            .insert("blob".into(), serde_json::Value::String("a".repeat(200_000)));
+        scene.widgets.push(w);
+
+        let budget = 1_000_000;
+        let mut h = History::with_byte_budget(scene.clone(), budget);
+        for i in 0..80 {
+            let mut next = (*h.scene).clone();
+            next.name = format!("edit-{i}");
+            h.commit(next, None);
+            assert!(
+                h.retained_bytes() <= budget,
+                "retained bytes {} exceeded budget {} at step {i}",
+                h.retained_bytes(),
+                budget
+            );
+        }
+        assert!(h.past.len() <= 5);
+        assert!(h.undo());
+        assert!(h.retained_bytes() <= budget);
+        assert!(h.redo());
+        assert!(h.retained_bytes() <= budget);
+        assert!(h.undo());
+        let mut branched = (*h.scene).clone();
+        branched.name = "branch".into();
+        h.commit(branched, None);
+        assert!(h.future.is_empty());
+        assert!(h.retained_bytes() <= budget);
     }
 
     #[test]

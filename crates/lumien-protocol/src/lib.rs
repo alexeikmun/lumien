@@ -72,6 +72,9 @@ fn decode_varint(buf: &[u8], mut offset: usize) -> Result<(u64, usize), Protocol
     while offset < buf.len() {
         let b = buf[offset];
         offset += 1;
+        if shift == 63 && b > 1 {
+            return Err(ProtocolError::InvalidVarint);
+        }
         result |= ((b & 0x7F) as u64) << shift;
         if (b & 0x80) == 0 {
             return Ok((result, offset));
@@ -176,10 +179,10 @@ pub fn validate_group_geometry(g: &LabelGroup) -> Result<(), ProtocolError> {
     if g.group_width == 0 || g.group_height == 0 {
         return Err(ProtocolError::InvalidGeometry("group dimensions must be non-zero"));
     }
-    if g.group_x + g.group_width > CANVAS_WIDTH {
+    if g.group_x.checked_add(g.group_width).is_none_or(|x| x > CANVAS_WIDTH) {
         return Err(ProtocolError::InvalidGeometry("group_x + group_width exceeds 2240"));
     }
-    if g.group_y + g.group_height > CANVAS_HEIGHT {
+    if g.group_y.checked_add(g.group_height).is_none_or(|y| y > CANVAS_HEIGHT) {
         return Err(ProtocolError::InvalidGeometry("group_y + group_height exceeds 1080"));
     }
     if g.labels.is_empty() {
@@ -563,7 +566,6 @@ pub fn parse_device_response(frame_bytes: &[u8]) -> Result<DeviceResponse, Proto
 }
 
 pub fn parse_device_response_payload(payload: &[u8]) -> Result<DeviceResponse, ProtocolError> {
-    let mut offset = 0;
     let mut version = 0;
     let mut ok = false;
     let mut device_info = None;
@@ -571,35 +573,17 @@ pub fn parse_device_response_payload(payload: &[u8]) -> Result<DeviceResponse, P
     let mut err_code = String::new();
     let mut err_why = String::new();
 
-    while offset < payload.len() {
-        let (tag_wire, new_offset) = decode_varint(payload, offset)?;
-        offset = new_offset;
-        let field_num = (tag_wire >> 3) as u32;
-        let wire_type = (tag_wire & 0x7) as u8;
-
-        match (field_num, wire_type) {
-            (1, 2) => {
-                // HeaderPb length-delimited
-                let (len, new_offset) = decode_varint(payload, offset)?;
-                offset = new_offset;
-                let end = offset + len as usize;
-                if end > payload.len() {
-                    return Err(ProtocolError::BufferTooShort { expected: end, actual: payload.len() });
-                }
-                let mut h_off = offset;
-                while h_off < end {
-                    let (h_tag, next_h) = decode_varint(payload, h_off)?;
-                    h_off = next_h;
-                    if (h_tag >> 3) == 1 && (h_tag & 7) == 0 {
-                        let (v, next_v) = decode_varint(payload, h_off)?;
-                        version = v as u32;
-                        h_off = next_v;
+    visit_fields(payload, |field_num, _, body| {
+        match (field_num, body) {
+            (1, Some(body)) => {
+                visit_fields(body, |tag, v, bytes| {
+                    if let (1, None) = (tag, bytes) {
+                        version = u32::try_from(v).map_err(|_| ProtocolError::InvalidResponse)?;
                     }
-                }
-                offset = end;
+                    Ok(())
+                })?;
             }
-            (2, 2) => {
-                let (body, end) = response_body(payload, offset)?;
+            (2, Some(body)) => {
                 visit_fields(body, |tag, value, bytes| {
                     match (tag, bytes) {
                         (1, Some(code)) => err_code = String::from_utf8_lossy(code).into_owned(),
@@ -609,29 +593,13 @@ pub fn parse_device_response_payload(payload: &[u8]) -> Result<DeviceResponse, P
                     }
                     Ok(())
                 })?;
-                offset = end;
             }
-            (500, 2) => {
-                // DeviceInfoPb length-delimited
-                let (len, new_offset) = decode_varint(payload, offset)?;
-                offset = new_offset;
-                let end = offset + len as usize;
-                if end > payload.len() {
-                    return Err(ProtocolError::BufferTooShort { expected: end, actual: payload.len() });
-                }
+            (500, Some(body)) => {
                 let mut info = DeviceInfo::default();
-                let mut i_off = offset;
-                while i_off < end {
-                    let (i_tag, next_i) = decode_varint(payload, i_off)?;
-                    i_off = next_i;
-                    let f = (i_tag >> 3) as u32;
-                    let w = (i_tag & 7) as u8;
-                    if w == 2 {
-                        let (s_len, next_s) = decode_varint(payload, i_off)?;
-                        i_off = next_s;
-                        let s_end = i_off + s_len as usize;
-                        let val = String::from_utf8_lossy(&payload[i_off..s_end]).to_string();
-                        match f {
+                visit_fields(body, |tag, _, bytes| {
+                    if let Some(s) = bytes {
+                        let val = String::from_utf8_lossy(s).into_owned();
+                        match tag {
                             1 => info.os_name = val,
                             2 => info.os_version = val,
                             3 => info.firmware_version = val,
@@ -641,63 +609,27 @@ pub fn parse_device_response_payload(payload: &[u8]) -> Result<DeviceResponse, P
                             10 => info.chip_id = val,
                             _ => {}
                         }
-                        i_off = s_end;
-                    } else if w == 0 {
-                        let (_, next_v) = decode_varint(payload, i_off)?;
-                        i_off = next_v;
                     }
-                }
+                    Ok(())
+                })?;
                 device_info = Some(info);
-                offset = end;
             }
-            (504, 2) => {
-                let (body, end) = response_body(payload, offset)?;
+            (504, Some(body)) => {
                 display_power = parse_display_power_config(body)?;
-                offset = end;
             }
-            (501, 2) => {
-                // DeviceAuthPb length-delimited: field 1 = string "ok"
-                let (body, end) = response_body(payload, offset)?;
+            (501 | 600, Some(body)) => {
                 if body == [0x0a, 0x02, b'o', b'k'] {
                     ok = true;
                 }
-                offset = end;
             }
-            (600, 2) => {
-                // DummyMsgPb length-delimited: field 1 = string "ok"
-                let (body, end) = response_body(payload, offset)?;
-                if body == [0x0a, 0x02, b'o', b'k'] {
-                    ok = true;
-                }
-                offset = end;
-            }
-            (800, 2) | (801, 2) | (802, 2) => {
-                // FileTransmitStatusPb / FileTransmitDataStatusPb / FileTransmitEndStatusPb:
-                // field 1 (file_trans_status) varint: 0 = OK, 1 = SpaceNotEnough, 2 = FileError, 3 = CRCFail
-                let (len, new_offset) = decode_varint(payload, offset)?;
-                offset = new_offset;
-                let end = offset + len as usize;
-                if end > payload.len() {
-                    return Err(ProtocolError::BufferTooShort { expected: end, actual: payload.len() });
-                }
+            (800..=802, Some(body)) => {
                 let mut status = 0u32;
-                let mut s_off = offset;
-                while s_off < end {
-                    let (s_tag, next_s) = decode_varint(payload, s_off)?;
-                    s_off = next_s;
-                    match s_tag & 7 {
-                        0 => {
-                            let (s_val, next_v) = decode_varint(payload, s_off)?;
-                            if (s_tag >> 3) == 1 { status = s_val as u32; }
-                            s_off = next_v;
-                        }
-                        2 => {
-                            let (s_len, next_l) = decode_varint(payload, s_off)?;
-                            s_off = next_l + s_len as usize;
-                        }
-                        _ => return Err(ProtocolError::InvalidResponse),
+                visit_fields(body, |tag, val, bytes| {
+                    if let (1, None) = (tag, bytes) {
+                        status = u32::try_from(val).map_err(|_| ProtocolError::InvalidResponse)?;
                     }
-                }
+                    Ok(())
+                })?;
                 if status == 0 {
                     ok = true;
                 } else {
@@ -709,22 +641,14 @@ pub fn parse_device_response_payload(payload: &[u8]) -> Result<DeviceResponse, P
                         n => format!("FileTransStatus_{}", n),
                     };
                 }
-                offset = end;
             }
-            _ => {
-                // Skip unknown length-delimited or varint
-                if wire_type == 2 {
-                    let (len, new_offset) = decode_varint(payload, offset)?;
-                    offset = new_offset + len as usize;
-                } else if wire_type == 0 {
-                    let (_, new_offset) = decode_varint(payload, offset)?;
-                    offset = new_offset;
-                } else {
-                    return Err(ProtocolError::InvalidResponse);
-                }
+            (1 | 2 | 500 | 501 | 504 | 600 | 800..=802, None) => {
+                return Err(ProtocolError::InvalidResponse);
             }
+            _ => {}
         }
-    }
+        Ok(())
+    })?;
 
     if !err_code.is_empty() || !err_why.is_empty() {
         return Ok(DeviceResponse::Error { code: err_code, why: err_why });
@@ -1065,5 +989,69 @@ mod tests {
             parse_device_response(&err_802),
             Ok(DeviceResponse::Error { code: "CRCFail".to_string(), why: "".to_string() })
         );
+    }
+
+    #[test]
+    fn malformed_nested_responses_and_varints_return_errors_without_panicking() {
+        // LUM-004: DeviceInfo body shorter than inner string length.
+        assert!(parse_device_response_payload(&[0xa2, 0x1f, 2, 10, 5]).is_err());
+
+        // Tenth varint byte > 1 overflows u64.
+        let overflow_varint = [0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x02];
+        assert_eq!(decode_varint(&overflow_varint, 0), Err(ProtocolError::InvalidVarint));
+
+        // Unknown field with length encoding 2^64 - 12 must not wrap cursor back to 0.
+        let mut wrap_payload = vec![0xfa, 0x07]; // unknown field 127, wire type 2
+        encode_varint(u64::MAX - 11, &mut wrap_payload);
+        assert_eq!(parse_device_response_payload(&wrap_payload), Err(ProtocolError::InvalidResponse));
+
+        // Nested DeviceInfo string attempting to cross into sibling field.
+        let cross_boundary = b"\xa2\x1f\x02\x0a\x04\xc2\x25\x04\x0a\x02ok";
+        assert_eq!(parse_device_response_payload(cross_boundary), Err(ProtocolError::InvalidResponse));
+
+        // Oversized unknown length after valid OK must fail instead of returning OK.
+        let mut after_ok = FIXTURE_RSP_OK[FRAME_HEADER_LEN..].to_vec();
+        after_ok.extend_from_slice(&[0xfa, 0x07, 0x50]);
+        assert_eq!(parse_device_response_payload(&after_ok), Err(ProtocolError::InvalidResponse));
+    }
+
+    #[test]
+    fn geometry_validation_rejects_u32_overflow_and_accepts_exact_edges() {
+        let label = Label {
+            label_id: 1,
+            line: 0,
+            order: 0,
+            gap_left: 0,
+            background: LabelBackground::None,
+            background_color: 0,
+            gradient_color: 0,
+            text_font: "roboto-regular".to_string(),
+            text_size: 40,
+            text_color: 0xFFFFFF,
+            text: "Test".to_string(),
+        };
+        let make = |x, y, w, h| LabelGroup {
+            group_id: 1,
+            group_x: x,
+            group_y: y,
+            group_width: w,
+            group_height: h,
+            text_align: TextAlign::Left,
+            line_gap: 0,
+            labels: vec![label.clone()],
+        };
+        assert!(matches!(
+            validate_group_geometry(&make(u32::MAX, 0, 440, 100)),
+            Err(ProtocolError::InvalidGeometry(_))
+        ));
+        assert!(matches!(
+            validate_group_geometry(&make(0, u32::MAX, 100, 440)),
+            Err(ProtocolError::InvalidGeometry(_))
+        ));
+        assert!(validate_group_geometry(&make(0, 0, CANVAS_WIDTH, CANVAS_HEIGHT)).is_ok());
+        assert!(matches!(
+            validate_group_geometry(&make(1, 0, CANVAS_WIDTH, 10)),
+            Err(ProtocolError::InvalidGeometry(_))
+        ));
     }
 }

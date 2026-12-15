@@ -15,6 +15,7 @@ enum AppSignal {
     Tray(TrayCommand),
     Brightness(u8),
     Error(String, String),
+    QuitConfirmed,
 }
 
 fn parse_config_dir_arg() -> PathBuf {
@@ -89,6 +90,7 @@ fn main() {
 
                 let open_task = cx.update(|cx| {
                     let config_dir = config_dir.clone();
+                    let quit_tx = signal_tx.clone();
                     gpui_kit::open_window(options, cx, move |window, cx| {
                         let hwnd = match HasWindowHandle::window_handle(window)
                             .expect("Win32 window handle")
@@ -109,6 +111,9 @@ fn main() {
                                     config_dir,
                                     enable_hardware: true,
                                     hwnd: Some(hwnd),
+                                    on_quit_confirmed: Some(Arc::new(move || {
+                                        let _ = quit_tx.try_send(AppSignal::QuitConfirmed);
+                                    })),
                                 },
                                 window,
                                 cx,
@@ -173,7 +178,19 @@ fn main() {
                                 })
                                 .detach();
                         }
-                        AppSignal::Tray(TrayCommand::Close) => break,
+                        AppSignal::Tray(TrayCommand::Close) => {
+                            if win_handle
+                                .update(cx, |_, window, cx| {
+                                    view.update(cx, |editor, cx| {
+                                        editor.request_quit(window, cx);
+                                    });
+                                })
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                        AppSignal::QuitConfirmed => break,
                     }
                 }
 

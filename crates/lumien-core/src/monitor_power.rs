@@ -72,13 +72,13 @@ pub fn sync(dev: &mut DisplaySession, config: &Path, on: bool) -> Result<bool, S
     if on && !ours {
         return Ok(true);
     }
-    crate::worker::ensure_usb_channel_available()?;
+    crate::worker::ensure_usb_channel_available_fresh()?;
     let current = dev.display_power()?;
     if state().on() != on {
         return Ok(false);
     }
     if current.enabled != on {
-        crate::worker::ensure_usb_channel_available()?;
+        crate::worker::ensure_usb_channel_available_fresh()?;
         if state().on() != on {
             return Ok(false);
         }

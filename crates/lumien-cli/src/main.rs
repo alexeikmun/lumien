@@ -98,27 +98,6 @@ fn print_usage() {
     eprintln!("  lumien-cli load-layout <file> [--dry-run]         Validate and apply a JSON layout to display");
 }
 
-fn check_process(name: &str) -> Vec<u32> {
-    let output = std::process::Command::new("tasklist")
-        .args(["/FI", &format!("IMAGENAME eq {}", name), "/FO", "CSV", "/NH"])
-        .output();
-
-    let mut pids = Vec::new();
-    if let Ok(out) = output {
-        let text = String::from_utf8_lossy(&out.stdout);
-        for line in text.lines() {
-            let parts: Vec<&str> = line.split(',').collect();
-            if parts.len() >= 2 {
-                let clean_pid = parts[1].trim_matches('"').trim();
-                if let Ok(pid) = clean_pid.parse::<u32>() {
-                    pids.push(pid);
-                }
-            }
-        }
-    }
-    pids
-}
-
 fn parse_hex_color(hex: &str) -> u32 {
     let clean = hex.trim_start_matches('#');
     u32::from_str_radix(clean, 16).unwrap_or(0x67E8D0)
@@ -281,13 +260,9 @@ mod bar_tests {
 
 /// Prevents command traffic from interleaving with another display controller.
 fn require_quiet_usb() {
-    for name in ["KANALI.exe", "Screen.exe", "UDB.exe", "lumien-app.exe", "lumien.exe", "lumien-cli.exe"] {
-        let mut pids = check_process(name);
-        pids.retain(|&pid| pid != std::process::id());
-        if !pids.is_empty() {
-            eprintln!("[PRE-FLIGHT BLOCKER] Close {name} ({pids:?}) to prevent USB packet interleaving.");
-            std::process::exit(2);
-        }
+    if let Err(e) = lumien_core::worker::ensure_usb_channel_available_fresh() {
+        eprintln!("[PRE-FLIGHT BLOCKER] {e}");
+        std::process::exit(2);
     }
 }
 
@@ -415,14 +390,24 @@ fn main() {
 
         "check-prereqs" => {
             println!("=== Lumien Communication Prerequisites Check ===");
-            let kanali_pids = check_process("KANALI.exe");
-            let screen_pids = check_process("Screen.exe");
-            let udb_pids = check_process("UDB.exe");
+            let blockers = match lumien_core::worker::list_blocking_usb_processes() {
+                Ok(list) => list,
+                Err(e) => {
+                    eprintln!("[ERROR] {e}");
+                    eprintln!("[BLOCKER] Failed to verify process inventory; refusing to report channel quiescent.");
+                    std::process::exit(2);
+                }
+            };
 
             println!("Active Process Inventory:");
-            println!("  KANALI.exe : {} instance(s) {:?}", kanali_pids.len(), kanali_pids);
-            println!("  Screen.exe : {} instance(s) {:?}", screen_pids.len(), screen_pids);
-            println!("  UDB.exe    : {} instance(s) {:?}", udb_pids.len(), udb_pids);
+            for name in ["KANALI.exe", "Screen.exe", "UDB.exe", "lumien-app.exe", "lumien.exe", "lumien-cli.exe"] {
+                let pids: Vec<u32> = blockers
+                    .iter()
+                    .filter(|(img, _)| img.eq_ignore_ascii_case(name))
+                    .map(|(_, pid)| *pid)
+                    .collect();
+                println!("  {name:<14} : {} instance(s) {:?}", pids.len(), pids);
+            }
 
             let devices = enumerate_devices();
             println!("\nDevice Topology:");
@@ -432,10 +417,11 @@ fn main() {
             }
 
             println!("\nPrerequisite Evaluation:");
-            if !udb_pids.is_empty() || !kanali_pids.is_empty() {
-                println!("  [BLOCKER] KANALI/UDB processes are active. Please close KANALI to prevent USB packet collisions.");
+            if !blockers.is_empty() {
+                println!("  [BLOCKER] Competing display controller processes are active. Close them to prevent USB packet collisions.");
+                std::process::exit(2);
             } else {
-                println!("  [OK] No KANALI processes active. Host USB channel is quiescent.");
+                println!("  [OK] No competing controller processes active. Host USB channel is quiescent.");
             }
         }
 

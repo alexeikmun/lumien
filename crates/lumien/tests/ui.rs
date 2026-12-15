@@ -51,6 +51,7 @@ fn editor_workflow_add_nudge_undo_background_and_dirty_prompt(cx: &mut TestAppCo
                     config_dir: cfg,
                     enable_hardware: false,
                     hwnd: None,
+                    on_quit_confirmed: None,
                 },
                 window,
                 cx,
@@ -142,6 +143,81 @@ fn editor_workflow_add_nudge_undo_background_and_dirty_prompt(cx: &mut TestAppCo
         });
         window.render_frame(cx);
         assert!(!editor.read(cx).is_dirty());
+    })
+    .unwrap();
+
+    let _ = fs::remove_dir_all(&config_dir);
+}
+
+#[gpui_kit::test]
+fn lum_003_tray_quit_prompts_when_dirty_and_exits_immediately_when_clean(cx: &mut TestAppContext) {
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+
+    let config_dir = temp_config_dir("quit-guard");
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        load_bundled_fonts(cx);
+        apply_lumien_theme(cx);
+        register_key_bindings(cx);
+    });
+
+    let quit_count = Arc::new(AtomicUsize::new(0));
+    let quit_cb_count = Arc::clone(&quit_count);
+    let cfg = config_dir.clone();
+    let (handle, editor) = open_root_window(cx, move |window, cx| {
+        cx.new(|cx| {
+            EditorView::new(
+                EditorConfig {
+                    config_dir: cfg,
+                    enable_hardware: false,
+                    hwnd: None,
+                    on_quit_confirmed: Some(Arc::new(move || {
+                        quit_cb_count.fetch_add(1, Ordering::SeqCst);
+                    })),
+                },
+                window,
+                cx,
+            )
+        })
+    });
+
+    let window_handle: AnyWindowHandle = handle.into();
+    cx.update_window(window_handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(editor.read(cx).is_dirty());
+
+        // Dirty quit must open prompt instead of confirming exit.
+        editor.update(cx, |view, cx| view.request_quit(window, cx));
+        window.render_frame(cx);
+        assert_eq!(quit_count.load(Ordering::SeqCst), 0);
+        assert!(window.try_find("unsaved-discard").is_some());
+
+        // Cancel keeps the editor alive.
+        window.click("unsaved-cancel", cx);
+        window.render_frame(cx);
+        assert_eq!(quit_count.load(Ordering::SeqCst), 0);
+
+        // Request quit again and choose "Don't save" -> confirms quit.
+        editor.update(cx, |view, cx| view.request_quit(window, cx));
+        window.render_frame(cx);
+        window.click("unsaved-discard", cx);
+        window.render_frame(cx);
+        assert_eq!(quit_count.load(Ordering::SeqCst), 1);
+
+        // Switch to a clean empty document and request quit -> exits immediately without prompting.
+        window.click("new-btn", cx);
+        window.render_frame(cx);
+        window.click("unsaved-discard", cx);
+        window.render_frame(cx);
+        assert!(!editor.read(cx).is_dirty());
+
+        editor.update(cx, |view, cx| view.request_quit(window, cx));
+        window.render_frame(cx);
+        assert!(window.try_find("unsaved-discard").is_none());
+        assert_eq!(quit_count.load(Ordering::SeqCst), 2);
     })
     .unwrap();
 

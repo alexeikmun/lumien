@@ -9,7 +9,53 @@ use std::{
     sync::Mutex,
 };
 
-const MAX_BYTES: usize = 15_000_000;
+const MAX_BYTES: usize = crate::scene::MAX_SCENE_BYTES;
+const RESERVED_CONFIG_FILES: &[&str] = &[
+    "layout-catalog.json",
+    "recent-layout.json",
+    "native-preferences-v1.json",
+    "monitor-power-restore",
+];
+const RESERVED_PRESET_FILES: &[&str] = &["catalog.json", "active_preset.txt"];
+
+fn normalize_for_compare(path: &Path) -> PathBuf {
+    let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut existing = abs.clone();
+    let mut tail = Vec::new();
+    while !existing.exists() {
+        let Some(name) = existing.file_name() else {
+            break;
+        };
+        tail.push(name.to_os_string());
+        if !existing.pop() {
+            break;
+        }
+    }
+    let mut resolved = fs::canonicalize(&existing).unwrap_or(existing);
+    for part in tail.into_iter().rev() {
+        resolved.push(part);
+    }
+    resolved
+}
+
+fn same_path_ci(a: &Path, b: &Path) -> bool {
+    let a = normalize_for_compare(a);
+    let b = normalize_for_compare(b);
+    a.to_string_lossy().eq_ignore_ascii_case(&b.to_string_lossy())
+}
+
+fn is_reserved_app_file(config_dir: &Path, target: &Path) -> bool {
+    let matches_dir = |dir: &Path, names: &[&str]| {
+        let parent_match = target.parent().is_some_and(|parent| same_path_ci(parent, dir))
+            && target
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|name| names.iter().any(|r| name.eq_ignore_ascii_case(r)));
+        parent_match || names.iter().any(|r| same_path_ci(target, &dir.join(r)))
+    };
+    matches_dir(config_dir, RESERVED_CONFIG_FILES)
+        || matches_dir(&config_dir.join("presets"), RESERVED_PRESET_FILES)
+}
 
 #[derive(Default)]
 pub struct LayoutStore(Mutex<HashSet<PathBuf>>);
@@ -242,6 +288,9 @@ pub fn save_layout_to_path(
     overwrite_existing: bool,
 ) -> Result<String, String> {
     let value = validate(content)?;
+    if is_reserved_app_file(config_dir, &path) {
+        return Err("This filename is used by Lumien settings".into());
+    }
     if overwrite_existing && !store.contains(&path)? {
         return Err("Choose a saved layout before overwriting it".into());
     }
@@ -297,5 +346,50 @@ mod tests {
         assert!(read_recent(&config).is_err());
         fs::remove_file(config).unwrap();
         fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
+    fn save_as_rejects_lumien_settings_filenames_inside_config_dir_only() {
+        let root = std::env::temp_dir().join(format!("lumien-reserved-names-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let config_dir = root.join("config");
+        let other_dir = root.join("layouts");
+        fs::create_dir_all(&other_dir).unwrap();
+        let store = LayoutStore::default();
+        let content =
+            r#"{"version":2,"width":2240,"height":1080,"name":"Test","widgets":[]}"#;
+
+        for name in [
+            "layout-catalog.json",
+            "recent-layout.json",
+            "RECENT-LAYOUT.JSON",
+            "native-preferences-v1.json",
+            "monitor-power-restore",
+        ] {
+            let target = config_dir.join(name);
+            assert!(
+                save_layout_to_path(&config_dir, &store, content, target.clone(), false).is_err(),
+                "expected reserved rejection for {name}"
+            );
+            assert!(!target.exists(), "reserved target must not be written");
+            assert!(!store.contains(&target).unwrap(), "reserved target must not be registered");
+        }
+
+        // Preset metadata files inside config_dir/presets are also reserved.
+        let preset_meta = config_dir.join("presets").join("catalog.json");
+        assert!(save_layout_to_path(&config_dir, &store, content, preset_meta, false).is_err());
+
+        // Ordinary filename in config_dir succeeds.
+        fs::create_dir_all(&config_dir).unwrap();
+        let normal = config_dir.join("my-layout.json");
+        let saved = save_layout_to_path(&config_dir, &store, content, normal.clone(), false).unwrap();
+        assert_eq!(PathBuf::from(&saved), normal);
+
+        // Reserved basename outside config_dir remains valid.
+        let outside = other_dir.join("recent-layout.json");
+        assert!(save_layout_to_path(&config_dir, &store, content, outside.clone(), false).is_ok());
+        assert!(read_layout(&outside).is_ok());
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

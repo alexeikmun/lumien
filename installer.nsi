@@ -1,5 +1,21 @@
 !include "MUI2.nsh"
 !include "FileFunc.nsh"
+!include "LogicLib.nsh"
+
+; Ensure installed Lumien binary is closed gracefully before modifying files (LUM-003).
+; Checks exclusive access to binaries inside $INSTDIR instead of force-killing by image name.
+!macro RequireInstalledLumienClosed
+    ${Do}
+        nsExec::Exec 'powershell.exe -NoProfile -NonInteractive -Command "& { param($$dir) foreach ($$n in \"lumien.exe\",\"lumien-app.exe\") { $$p = Join-Path $$dir $$n; if (Test-Path -LiteralPath $$p) { try { $$s = [IO.File]::Open($$p, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None); $$s.Close() } catch { exit 1 } } }; exit 0 }" "$INSTDIR"'
+        Pop $0
+        ${If} $0 == 0
+            ${ExitDo}
+        ${EndIf}
+        IfSilent +2 0
+            MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "Lumien is currently running from $INSTDIR.$\r$\n$\r$\nPlease quit Lumien from the system tray so unsaved layout changes can be saved, then click Retry." IDRETRY +2
+        Abort "Lumien is still running in $INSTDIR. Quit it from the system tray and retry."
+    ${Loop}
+!macroend
 
 SetCompressor /SOLID lzma
 
@@ -50,9 +66,8 @@ VIAddVersionKey "ProductVersion" "${VERSION}"
 
 ; Installer Section
 Section "Lumien" SecLumien
-    DetailPrint "Closing running Lumien instances..."
-    nsExec::Exec 'taskkill /F /IM lumien.exe'
-    nsExec::Exec 'taskkill /F /IM lumien-app.exe'
+    DetailPrint "Checking whether installed Lumien is closed..."
+    !insertmacro RequireInstalledLumienClosed
 
     SetOutPath "$INSTDIR"
     Delete "$INSTDIR\lumien-app.exe"
@@ -102,9 +117,8 @@ SectionEnd
 
 ; Uninstaller Section
 Section "Uninstall"
-    DetailPrint "Closing running Lumien instances..."
-    nsExec::Exec 'taskkill /F /IM lumien.exe'
-    nsExec::Exec 'taskkill /F /IM lumien-app.exe'
+    DetailPrint "Checking whether installed Lumien is closed..."
+    !insertmacro RequireInstalledLumienClosed
 
     ; Remove files
     Delete "$INSTDIR\lumien.exe"
